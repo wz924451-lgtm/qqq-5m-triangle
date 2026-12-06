@@ -1,0 +1,83 @@
+name: QQQ 5m Stock-Pattern triangle
+
+"on":
+  schedule:
+    - cron: '31-56/5 9 * * 1-5'
+      timezone: 'America/New_York'
+    - cron: '1-56/5 10-15 * * 1-5'
+      timezone: 'America/New_York'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'demo / test-notification / dry-run / scan'
+        required: true
+        default: demo
+        type: choice
+        options:
+          - demo
+          - test-notification
+          - dry-run
+          - scan
+
+permissions:
+  contents: write
+
+concurrency:
+  group: qqq-stock-pattern
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements-qqq.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements-qqq.txt
+
+      - name: Scan / test
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          ALPACA_FEED: ${{ vars.ALPACA_FEED || 'iex' }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          SCAN_MODE: ${{ inputs.mode || 'scan' }}
+        run: python qqq_triangle.py --mode "$SCAN_MODE"
+
+      - name: Preserve successful alert deduplication
+        if: always()
+        shell: bash
+        env:
+          TARGET_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [ -f qqq_intraday_state.json ]; then
+            git add qqq_intraday_state.json
+            if ! git diff --cached --quiet; then
+              git config user.name "qqq-triangle-bot"
+              git config user.email "qqq-triangle-bot@users.noreply.github.com"
+              git commit -m "QQQ: persist sent triangle alerts"
+              git pull --rebase origin "$TARGET_BRANCH"
+              git push origin "HEAD:refs/heads/$TARGET_BRANCH"
+            fi
+          fi
+
+      - name: Save test image
+        if: ${{ always() && github.event_name == 'workflow_dispatch' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: qqq-preview
+          path: |
+            qqq_demo.png
+            qqq_dry_run.png
+          if-no-files-found: ignore
+          retention-days: 3
