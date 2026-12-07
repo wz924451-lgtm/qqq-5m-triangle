@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""QQQ 5-minute Stock-Pattern adapter. Alerts only; no orders.
+"""QQQ/IWM 5-minute Stock-Pattern adapter. Alerts only; no orders.
 Original detector: Benny Thadikaran's Stock-Pattern, GPL-3.0.
 See README-QQQ.md and LICENSE-Stock-Pattern.txt.
 """
@@ -24,7 +24,8 @@ import pandas as pd
 
 import qqq_stock_pattern_utils as upstream
 
-SYMBOL = "QQQ"
+SYMBOL = "QQQ"  # Legacy default for existing calls/state
+SYMBOLS = ("QQQ", "IWM")
 NY = ZoneInfo("America/New_York")
 STEP = pd.Timedelta(minutes=5)
 WARN_MINUTES = 8.0
@@ -86,10 +87,10 @@ def latest_closed_start(now: pd.Timestamp, start: pd.Timestamp) -> pd.Timestamp:
     return start + (elapsed - 1) * STEP
 
 
-def parse_bars(records: list, start: pd.Timestamp, expected: pd.Timestamp) -> pd.DataFrame:
+def parse_bars(records: list, start: pd.Timestamp, expected: pd.Timestamp, symbol: str = SYMBOL) -> pd.DataFrame:
     """Use complete, real 5m bars only; do not manufacture missing OHLC."""
     if not records:
-        raise RuntimeError("没有取得QQQ 5分钟行情")
+        raise RuntimeError(f"没有取得{symbol} 5分钟行情")
     raw = pd.DataFrame(records)
     if not {"t", "o", "h", "l", "c", "v"}.issubset(raw.columns):
         raise RuntimeError("行情字段缺失")
@@ -116,9 +117,9 @@ def parse_bars(records: list, start: pd.Timestamp, expected: pd.Timestamp) -> pd
     return df
 
 
-def get_bars(start: pd.Timestamp, expected: pd.Timestamp, feed: str) -> pd.DataFrame:
+def get_bars(start: pd.Timestamp, expected: pd.Timestamp, feed: str, symbol: str = SYMBOL) -> pd.DataFrame:
     params = {
-        "symbols": SYMBOL, "timeframe": "5Min", "feed": feed,
+        "symbols": symbol, "timeframe": "5Min", "feed": feed,
         "adjustment": "raw", "start": start.tz_convert("UTC").isoformat(),
         "end": (expected + STEP).tz_convert("UTC").isoformat(), "limit": 10000,
     }
@@ -126,11 +127,11 @@ def get_bars(start: pd.Timestamp, expected: pd.Timestamp, feed: str) -> pd.DataF
     if not isinstance(payload, dict) or "bars" not in payload:
         raise RuntimeError("Alpaca行情响应异常")
     if payload.get("next_page_token"):
-        raise RuntimeError("QQQ单日行情出现意外分页，本次拒绝不完整数据")
-    return parse_bars((payload["bars"] or {}).get(SYMBOL, []), start, expected)
+        raise RuntimeError(f"{symbol}单日行情出现意外分页，本次拒绝不完整数据")
+    return parse_bars((payload["bars"] or {}).get(symbol, []), start, expected, symbol)
 
 
-def candidate(result: dict, df: pd.DataFrame, session_end: pd.Timestamp):
+def candidate(result: dict, df: pd.DataFrame, session_end: pd.Timestamp, symbol: str = SYMBOL):
     """Project the ORIGINAL detector's lines to their intersection.
     This is an alert-timing filter, not a new triangle detector.
     """
@@ -159,13 +160,13 @@ def candidate(result: dict, df: pd.DataFrame, session_end: pd.Timestamp):
         return None
     anchors = {p: pd.Timestamp(result["points"][p][0]).isoformat() for p in "ABCD"}
     return {
-        "kind": result["alt_name"], "apex": apex, "up": up, "low": low,
+        "symbol": symbol, "kind": result["alt_name"], "apex": apex, "up": up, "low": low,
         "mu": mu, "ml": ml, "anchors": anchors, "result": result,
         "bar": df.index[-1], "price": float(df["Close"].iloc[-1]),
     }
 
 
-def scan(df: pd.DataFrame, session_end: pd.Timestamp) -> list[dict]:
+def scan(df: pd.DataFrame, session_end: pd.Timestamp, symbol: str = SYMBOL) -> list[dict]:
     """Invoke upstream get_max_min / find_triangles; do not re-fit its lines."""
     if len(df) < MIN_BARS:
         return []
@@ -182,8 +183,8 @@ def scan(df: pd.DataFrame, session_end: pd.Timestamp) -> list[dict]:
         try:
             pivots = upstream.get_max_min(sub, barsLeft=PIVOT_LEFT,
                                            barsRight=PIVOT_RIGHT, pivot_type="both")
-            result = upstream.find_triangles(SYMBOL, sub, pivots, {}) if len(pivots) >= 5 else None
-            item = candidate(result, sub, session_end) if result else None
+            result = upstream.find_triangles(symbol, sub, pivots, {}) if len(pivots) >= 5 else None
+            item = candidate(result, sub, session_end, symbol) if result else None
             completed += 1
             if item is not None and not any(same_shape(item, x) for x in found):
                 found.append(item)
@@ -197,6 +198,9 @@ def scan(df: pd.DataFrame, session_end: pd.Timestamp) -> list[dict]:
 
 
 def same_shape(x: dict, y: dict) -> bool:
+    # Old records without a symbol belong to QQQ; never deduplicate IWM against them.
+    if x.get("symbol", SYMBOL) != y.get("symbol", SYMBOL):
+        return False
     matches = sum(x["anchors"].get(k) == y["anchors"].get(k) for k in "ABCD")
     if matches >= 3:
         return True
@@ -233,7 +237,7 @@ def save_state(state: dict, path: Path = STATE_PATH) -> None:
 
 def record(item: dict, state: dict, path: Path = STATE_PATH):
     state["sent"].append({
-        "anchors": item["anchors"], "kind": item["kind"], "apex": item["apex"].isoformat(),
+        "symbol": item.get("symbol", SYMBOL), "anchors": item["anchors"], "kind": item["kind"], "apex": item["apex"].isoformat(),
         "alert_bar": item["bar"].isoformat(), "sent_at": clock().isoformat(),
     })
     save_state(state, path)
@@ -280,7 +284,7 @@ def render_chart(df: pd.DataFrame, item: dict, demo_only: bool = False) -> bytes
     ax.annotate("Apex "+item["apex"].strftime("%H:%M:%S"),(apex_i,ap_y),
                 xytext=(-5,16),textcoords="offset points",ha="right",color="#fbbf24",fontsize=10)
     ax.set_xlim(start_i-1,max(end_i+1,apex_i+1))
-    ax.set_title(f"QQQ  |  5m  |  {item['kind']} triangle  |  Stock-Pattern" + ("  |  DEMO" if demo_only else ""),
+    ax.set_title(f"{item.get('symbol', SYMBOL)}  |  5m  |  {item['kind']} triangle  |  Stock-Pattern" + ("  |  DEMO" if demo_only else ""),
                  loc="left", color=fg, fontsize=15, fontweight="bold",pad=13)
     ax.set_ylabel("USD",color=fg)
     vol.set_ylabel("Volume",color=fg,fontsize=9)
@@ -296,7 +300,7 @@ def render_chart(df: pd.DataFrame, item: dict, demo_only: bool = False) -> bytes
     return buf.getvalue()
 
 
-def send_discord(message: str, png: bytes):
+def send_discord(message: str, png: bytes, symbol: str = SYMBOL):
     """Upload a single Discord message + chart; never log or persist secrets."""
     url = os.getenv("DISCORD_WEBHOOK", "").strip()
     parts = urlsplit(url)
@@ -305,11 +309,12 @@ def send_discord(message: str, png: bytes):
         or parts.query or parts.fragment or parts.username or parts.password):
         raise RuntimeError("请在Secret DISCORD_WEBHOOK填入完整的Discord webhook地址")
     boundary = "----qqq" + uuid.uuid4().hex
+    filename = f"{symbol.lower()}_triangle.png"
     payload = json.dumps({"content":message, "allowed_mentions":{"parse":[]},
-                          "attachments":[{"id":0,"filename":"qqq_triangle.png"}]},ensure_ascii=False).encode()
+                          "attachments":[{"id":0,"filename":filename}]},ensure_ascii=False).encode()
     body = b"".join([
         f"--{boundary}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n".encode(), payload, b"\r\n",
-        f"--{boundary}\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"qqq_triangle.png\"\r\nContent-Type: image/png\r\n\r\n".encode(), png,
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"{filename}\"\r\nContent-Type: image/png\r\n\r\n".encode(), png,
         f"\r\n--{boundary}--\r\n".encode(),
     ])
     req = Request(url+"?wait=true",data=body,headers={"Content-Type":f"multipart/form-data; boundary={boundary}",
@@ -329,7 +334,7 @@ def send_discord(message: str, png: bytes):
 def message(item: dict, now: pd.Timestamp, feed: str) -> str:
     remain=(item["apex"]-now).total_seconds()/60
     return (
-        f"🔔 QQQ | 5分钟 | {LABELS[item['kind']]}\n"
+        f"🔔 {item.get('symbol', SYMBOL)} | 5分钟 | {LABELS[item['kind']]}\n"
         f"算法：Stock-Pattern（Benny Thadikaran）\n"
         f"K线收盘：{(item['bar']+STEP).strftime('%H:%M')} ET\n"
         f"理论交点：{item['apex'].strftime('%H:%M:%S')} ET｜剩余 {remain:.1f} 分钟\n"
@@ -349,18 +354,22 @@ def synthetic_frame() -> pd.DataFrame:
 
 
 def demo(notify: bool):
-    df=synthetic_frame()
-    end=df.index[0].normalize()+pd.Timedelta(hours=16)
-    items=scan(df,end)
-    if not items:
-        raise RuntimeError("模拟数据未被原版算法识别")
-    item=items[0]
-    png=render_chart(df,item,demo_only=True)
-    Path("qqq_demo.png").write_bytes(png)
-    if notify:
-        send_discord("🧪 QQQ 5分钟三角形通知测试｜模拟K线，非真实行情，非交易信号。",png)
-    print("模拟检测完成，生成 qqq_demo.png")
-
+    for symbol in SYMBOLS:
+        df=synthetic_frame()
+        if symbol == "IWM":
+            # Shift the deterministic mock price level; no real market data.
+            df.loc[:, ["Open","High","Low","Close"]] -= 250
+        end=df.index[0].normalize()+pd.Timedelta(hours=16)
+        items=scan(df,end,symbol)
+        if not items:
+            raise RuntimeError(f"{symbol}模拟数据未被原版算法识别")
+        item=items[0]
+        png=render_chart(df,item,demo_only=True)
+        filename=f"{symbol.lower()}_demo.png"
+        Path(filename).write_bytes(png)
+        if notify:
+            send_discord(f"🧪 {symbol} 5分钟三角形通知测试｜模拟K线，非真实行情，非交易信号。",png,symbol)
+        print(f"{symbol} 模拟检测完成，生成 {filename}")
 
 def run(mode: str):
     # Outside regular hours skip promptly; the calendar additionally handles market holidays/early closes.
@@ -384,32 +393,44 @@ def run(mode: str):
     feed=os.getenv("ALPACA_FEED","iex").strip().lower() or "iex"
     if feed not in {"iex","sip"}:
         raise RuntimeError("ALPACA_FEED只能是iex或sip；不允许15分钟延迟行情")
-    df=get_bars(start,expected,feed)
-    items=scan(df,end)
-    print(f"QQQ 5m 已确认 {len(df)} 根；原版候选={len(items)}；最新收盘={(df.index[-1]+STEP).strftime('%H:%M')} ET")
     state=load_state(now.strftime("%Y-%m-%d"))
-    for item in items:
-        if any(same_shape(item, old) for old in state["sent"]):
-            print("同一几何形态已通知，跳过")
-            continue
-        if not eligible(item,clock(),end):
-            print("不在有效预警窗口或数据过期，跳过")
-            continue
-        png=render_chart(df,item)
-        # Recheck clock after rendering and before HTTP transmission.
-        current=clock()
-        if not eligible(item,current,end):
-            print("绘图完成后已过窗口，丢弃")
-            continue
-        msg=message(item,current,feed)
-        if mode=="dry-run":
-            print(msg)
-            Path("qqq_dry_run.png").write_bytes(png)
-        else:
-            send_discord(msg,png)
-            record(item,state)
-    print("本次扫描结束")
-
+    failures=[]
+    for symbol in SYMBOLS:
+        try:
+            # Compute freshness independently so a slow QQQ request cannot make IWM stale.
+            now=clock()
+            if not start <= now < end:
+                break
+            expected=latest_closed_start(now,start)
+            df=get_bars(start,expected,feed,symbol)
+            items=scan(df,end,symbol)
+            print(f"{symbol} 5m 已确认 {len(df)} 根；原版候选={len(items)}；最新收盘={(df.index[-1]+STEP).strftime('%H:%M')} ET")
+            for item in items:
+                if any(same_shape(item, old) for old in state["sent"]):
+                    print(f"{symbol} 同一几何形态已通知，跳过")
+                    continue
+                if not eligible(item,clock(),end):
+                    print(f"{symbol} 不在有效预警窗口或数据过期，跳过")
+                    continue
+                png=render_chart(df,item)
+                current=clock()
+                if not eligible(item,current,end):
+                    print(f"{symbol} 绘图完成后已过窗口，丢弃")
+                    continue
+                msg=message(item,current,feed)
+                if mode=="dry-run":
+                    print(msg)
+                    Path(f"{symbol.lower()}_dry_run.png").write_bytes(png)
+                else:
+                    send_discord(msg,png,symbol)
+                    record(item,state)
+        except Exception as exc:
+            failures.append(symbol)
+            detail=str(exc) if isinstance(exc, RuntimeError) else "详见输入与依赖配置"
+            print(f"{symbol} 扫描失败：{type(exc).__name__}: {detail}",file=sys.stderr)
+    if failures:
+        raise RuntimeError("部分标的扫描失败：" + ",".join(failures))
+    print("QQQ/IWM 本次扫描结束")
 
 def main():
     parser=argparse.ArgumentParser()
