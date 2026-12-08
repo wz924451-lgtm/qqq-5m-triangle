@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""QQQ/IWM 5-minute Stock-Pattern adapter. Alerts only; no orders.
+"""QQQ/IWM 5/10/15-minute Stock-Pattern adapter. Alerts only; no orders.
 Original detector: Benny Thadikaran's Stock-Pattern, GPL-3.0.
 See README-QQQ.md and LICENSE-Stock-Pattern.txt.
 """
@@ -28,6 +28,7 @@ SYMBOL = "QQQ"  # Legacy default for existing calls/state
 SYMBOLS = ("QQQ", "IWM")
 NY = ZoneInfo("America/New_York")
 STEP = pd.Timedelta(minutes=5)
+TIMEFRAMES = (5, 10, 15)
 WARN_MINUTES = 8.0
 BAR_SETTLE_SECONDS = 15
 # Confirmed pivots only. The upstream CLI default is 6/6; 2/2 is
@@ -131,10 +132,27 @@ def get_bars(start: pd.Timestamp, expected: pd.Timestamp, feed: str, symbol: str
     return parse_bars((payload["bars"] or {}).get(symbol, []), start, expected, symbol)
 
 
-def candidate(result: dict, df: pd.DataFrame, session_end: pd.Timestamp, symbol: str = SYMBOL):
+def aggregate(df: pd.DataFrame, minutes: int, session_start: pd.Timestamp) -> pd.DataFrame:
+    if minutes == 5:
+        return df
+    if minutes not in TIMEFRAMES:
+        raise ValueError("Unsupported timeframe")
+    n=minutes//5
+    group=df.resample(f"{minutes}min",origin=session_start,label="left",closed="left")
+    out=group.agg({"Open":"first","High":"max","Low":"min","Close":"last","Volume":"sum"})
+    out=out.loc[group["Close"].count()==n].dropna()
+    step=pd.Timedelta(minutes=minutes)
+    gaps=np.flatnonzero(np.diff(out.index.asi8)!=step.value)
+    if len(gaps):
+        out=out.iloc[gaps[-1]+1:]
+    return out
+
+
+def candidate(result: dict, df: pd.DataFrame, session_end: pd.Timestamp, symbol: str = SYMBOL, minutes: int = 5):
     """Project the ORIGINAL detector's lines to their intersection.
     This is an alert-timing filter, not a new triangle detector.
     """
+    step = pd.Timedelta(minutes=minutes)
     if result.get("pattern") != "TRNG" or result.get("alt_name") not in LABELS:
         return None
     if pd.Timestamp(result["end"]) != df.index[-1]:
@@ -153,25 +171,25 @@ def candidate(result: dict, df: pd.DataFrame, session_end: pd.Timestamp, symbol:
     distance = (up - low) / (ml - mu)
     if not math.isfinite(distance) or not 0 < distance <= 78:
         return None
-    apex = df.index[-1] + distance * STEP
-    if not df.index[-1] + STEP < apex <= session_end:
+    apex = df.index[-1] + distance * step
+    if not df.index[-1] + step < apex <= session_end:
         return None
     if not low <= float(df["Close"].iloc[-1]) <= up:
         return None
     anchors = {p: pd.Timestamp(result["points"][p][0]).isoformat() for p in "ABCD"}
     return {
-        "symbol": symbol, "kind": result["alt_name"], "apex": apex, "up": up, "low": low,
+        "symbol": symbol, "minutes":minutes, "kind": result["alt_name"], "apex": apex, "up": up, "low": low,
         "mu": mu, "ml": ml, "anchors": anchors, "result": result,
         "bar": df.index[-1], "price": float(df["Close"].iloc[-1]),
     }
 
 
-def scan(df: pd.DataFrame, session_end: pd.Timestamp, symbol: str = SYMBOL) -> list[dict]:
+def scan(df: pd.DataFrame, session_end: pd.Timestamp, symbol: str = SYMBOL, minutes: int = 5) -> list[dict]:
     """Invoke upstream get_max_min / find_triangles; do not re-fit its lines."""
     if len(df) < MIN_BARS:
         return []
-    if not (np.diff(df.index.asi8) == STEP.value).all():
-        raise ValueError("scan requires a contiguous 5m frame")
+    if not (np.diff(df.index.asi8) == pd.Timedelta(minutes=minutes).value).all():
+        raise ValueError("scan requires a contiguous timeframe")
     if len(set(df.index.date)) != 1:
         raise ValueError("scan requires one trading session")
     # Full session plus selected trailing windows so later, separate formations
@@ -184,7 +202,7 @@ def scan(df: pd.DataFrame, session_end: pd.Timestamp, symbol: str = SYMBOL) -> l
             pivots = upstream.get_max_min(sub, barsLeft=PIVOT_LEFT,
                                            barsRight=PIVOT_RIGHT, pivot_type="both")
             result = upstream.find_triangles(symbol, sub, pivots, {}) if len(pivots) >= 5 else None
-            item = candidate(result, sub, session_end, symbol) if result else None
+            item = candidate(result, sub, session_end, symbol, minutes) if result else None
             completed += 1
             if item is not None and not any(same_shape(item, x) for x in found):
                 found.append(item)
@@ -199,7 +217,7 @@ def scan(df: pd.DataFrame, session_end: pd.Timestamp, symbol: str = SYMBOL) -> l
 
 def same_shape(x: dict, y: dict) -> bool:
     # Old records without a symbol belong to QQQ; never deduplicate IWM against them.
-    if x.get("symbol", SYMBOL) != y.get("symbol", SYMBOL):
+    if (x.get("symbol", SYMBOL),x.get("minutes",5)) != (y.get("symbol", SYMBOL),y.get("minutes",5)):
         return False
     matches = sum(x["anchors"].get(k) == y["anchors"].get(k) for k in "ABCD")
     if matches >= 3:
@@ -210,9 +228,10 @@ def same_shape(x: dict, y: dict) -> bool:
 def eligible(item: dict, now: pd.Timestamp, end: pd.Timestamp) -> bool:
     remaining = (item["apex"] - now).total_seconds() / 60
     # Refuse delayed alerts even if they once met the condition on a past bar.
-    stale = now >= item["bar"] + 2 * STEP + pd.Timedelta(seconds=BAR_SETTLE_SECONDS)
+    step = pd.Timedelta(minutes=item.get("minutes",5))
+    stale = now >= item["bar"] + 2 * step + pd.Timedelta(seconds=BAR_SETTLE_SECONDS)
     return (0 < remaining <= WARN_MINUTES and not stale
-            and item["bar"] + STEP <= now < end)
+            and item["bar"] + step <= now < end)
 
 
 def load_state(day: str, path: Path = STATE_PATH) -> dict:
@@ -237,7 +256,7 @@ def save_state(state: dict, path: Path = STATE_PATH) -> None:
 
 def record(item: dict, state: dict, path: Path = STATE_PATH):
     state["sent"].append({
-        "symbol": item.get("symbol", SYMBOL), "anchors": item["anchors"], "kind": item["kind"], "apex": item["apex"].isoformat(),
+        "symbol": item.get("symbol", SYMBOL), "minutes":item.get("minutes",5), "anchors": item["anchors"], "kind": item["kind"], "apex": item["apex"].isoformat(),
         "alert_bar": item["bar"].isoformat(), "sent_at": clock().isoformat(),
     })
     save_state(state, path)
@@ -253,7 +272,7 @@ def render_chart(df: pd.DataFrame, item: dict, demo_only: bool = False) -> bytes
     a_i = int(df.index.get_loc(pd.Timestamp(item["anchors"]["A"])))
     b_i = int(df.index.get_loc(pd.Timestamp(item["anchors"]["B"])))
     start_i = max(0, min(a_i,b_i)-3)
-    apex_i = end_i + (item["apex"]-item["bar"])/STEP
+    apex_i = end_i + (item["apex"]-item["bar"])/pd.Timedelta(minutes=item.get("minutes",5))
     fig, (ax, vol) = plt.subplots(2, 1, figsize=(10.6,6.0), sharex=True,
         gridspec_kw={"height_ratios":[4,1]})
     fig.subplots_adjust(left=.085,right=.975,bottom=.115,top=.88,hspace=.06)
@@ -284,7 +303,7 @@ def render_chart(df: pd.DataFrame, item: dict, demo_only: bool = False) -> bytes
     ax.annotate("Apex "+item["apex"].strftime("%H:%M:%S"),(apex_i,ap_y),
                 xytext=(-5,16),textcoords="offset points",ha="right",color="#fbbf24",fontsize=10)
     ax.set_xlim(start_i-1,max(end_i+1,apex_i+1))
-    ax.set_title(f"{item.get('symbol', SYMBOL)}  |  5m  |  {item['kind']} triangle  |  Stock-Pattern" + ("  |  DEMO" if demo_only else ""),
+    ax.set_title(f"{item.get('symbol', SYMBOL)}  |  {item.get('minutes',5)}m  |  {item['kind']} triangle  |  Stock-Pattern" + ("  |  DEMO" if demo_only else ""),
                  loc="left", color=fg, fontsize=15, fontweight="bold",pad=13)
     ax.set_ylabel("USD",color=fg)
     vol.set_ylabel("Volume",color=fg,fontsize=9)
@@ -334,9 +353,9 @@ def send_discord(message: str, png: bytes, symbol: str = SYMBOL):
 def message(item: dict, now: pd.Timestamp, feed: str) -> str:
     remain=(item["apex"]-now).total_seconds()/60
     return (
-        f"🔔 {item.get('symbol', SYMBOL)} | 5分钟 | {LABELS[item['kind']]}\n"
+        f"🔔 {item.get('symbol', SYMBOL)} | {item.get('minutes',5)}分钟 | {LABELS[item['kind']]}\n"
         f"算法：Stock-Pattern（Benny Thadikaran）\n"
-        f"K线收盘：{(item['bar']+STEP).strftime('%H:%M')} ET\n"
+        f"K线收盘：{(item['bar']+pd.Timedelta(minutes=item.get('minutes',5))).strftime('%H:%M')} ET\n"
         f"理论交点：{item['apex'].strftime('%H:%M:%S')} ET｜剩余 {remain:.1f} 分钟\n"
         f"最近收盘价：{item['price']:.2f}｜上边 {item['up']:.2f}｜下边 {item['low']:.2f}\n"
         f"行情：{feed.upper()}｜收口可能失败，不代表买卖信号"
@@ -402,28 +421,33 @@ def run(mode: str):
             if not start <= now < end:
                 break
             expected=latest_closed_start(now,start)
-            df=get_bars(start,expected,feed,symbol)
-            items=scan(df,end,symbol)
-            print(f"{symbol} 5m 已确认 {len(df)} 根；原版候选={len(items)}；最新收盘={(df.index[-1]+STEP).strftime('%H:%M')} ET")
-            for item in items:
-                if any(same_shape(item, old) for old in state["sent"]):
-                    print(f"{symbol} 同一几何形态已通知，跳过")
+            base_df=get_bars(start,expected,feed,symbol)
+            for minutes in TIMEFRAMES:
+                df=aggregate(base_df,minutes,start)
+                if df.empty:
                     continue
-                if not eligible(item,clock(),end):
-                    print(f"{symbol} 不在有效预警窗口或数据过期，跳过")
-                    continue
-                png=render_chart(df,item)
-                current=clock()
-                if not eligible(item,current,end):
-                    print(f"{symbol} 绘图完成后已过窗口，丢弃")
-                    continue
-                msg=message(item,current,feed)
-                if mode=="dry-run":
-                    print(msg)
-                    Path(f"{symbol.lower()}_dry_run.png").write_bytes(png)
-                else:
-                    send_discord(msg,png,symbol)
-                    record(item,state)
+                items=scan(df,end,symbol,minutes)
+                step=pd.Timedelta(minutes=minutes)
+                print(f"{symbol} {minutes}m 已确认 {len(df)} 根；原版候选={len(items)}；最新收盘={(df.index[-1]+step).strftime('%H:%M')} ET")
+                for item in items:
+                    if any(same_shape(item, old) for old in state["sent"]):
+                        print(f"{symbol} 同一几何形态已通知，跳过")
+                        continue
+                    if not eligible(item,clock(),end):
+                        print(f"{symbol} 不在有效预警窗口或数据过期，跳过")
+                        continue
+                    png=render_chart(df,item)
+                    current=clock()
+                    if not eligible(item,current,end):
+                        print(f"{symbol} 绘图完成后已过窗口，丢弃")
+                        continue
+                    msg=message(item,current,feed)
+                    if mode=="dry-run":
+                        print(msg)
+                        Path(f"{symbol.lower()}_dry_run.png" if minutes==5 else f"{symbol.lower()}_{minutes}m_dry_run.png").write_bytes(png)
+                    else:
+                        send_discord(msg,png,symbol)
+                        record(item,state)
         except Exception as exc:
             failures.append(symbol)
             detail=str(exc) if isinstance(exc, RuntimeError) else "详见输入与依赖配置"
