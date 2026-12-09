@@ -1,0 +1,11 @@
+{
+  "key": "",
+  "secret": "",
+  "discord": "",
+  "feed": "sip",
+  "symbols": "MU NVDA TSLA AAPL AMD SPCX AMZN MSFT META GOOGL AVGO",
+  "min_dollars": 500000,
+  "jump_pct": 0.65,
+  "burst_ratio": 2.0,
+  "burst_dollars": 250000
+}
