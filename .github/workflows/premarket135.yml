@@ -28,6 +28,6 @@ jobs:
       - name: 扫描盘前新闻和期权到期日
         run: python news.py
         env:
-          ALPACA_KEY: ${{ secrets.ALPACA_KEY }}
-          ALPACA_SECRET: ${{ secrets.ALPACA_SECRET }}
+          ALPACA_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET: ${{ secrets.ALPACA_SECRET_KEY }}
           DISCORD_WEBHOOK: ${{ secrets.PREMARKET_DISCORD }}
