@@ -1,0 +1,33 @@
+name: 盘前最强股新闻监控
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '13 4,5,6,7,8,9 * * 1-5'
+      timezone: America/New_York
+    - cron: '25 9 * * 1-5'
+      timezone: America/New_York
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: 下载代码
+        uses: actions/checkout@v4
+
+      - name: 安装Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 扫描盘前新闻和期权到期日
+        run: python news.py
+        env:
+          ALPACA_KEY: ${{ secrets.ALPACA_KEY }}
+          ALPACA_SECRET: ${{ secrets.ALPACA_SECRET }}
+          DISCORD_WEBHOOK: ${{ secrets.PREMARKET_DISCORD }}
