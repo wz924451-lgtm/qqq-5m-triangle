@@ -2,11 +2,11 @@ name: 盘前最强股新闻监控
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '13 4,5,6,7,8,9 * * 1-5'
-      timezone: America/New_York
-    - cron: '25 9 * * 1-5'
-      timezone: America/New_York
+  #   schedule:
+  #     - cron: '13 4,5,6,7,8,9 * * 1-5'
+  #       timezone: America/New_York
+  #     - cron: '25 9 * * 1-5'
+  #       timezone: America/New_York
 
 permissions:
   contents: read
