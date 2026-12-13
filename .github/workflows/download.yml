@@ -1,0 +1,128 @@
+name: 热门股历史K线下载
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 安装依赖
+        run: pip install alpaca-py pandas
+
+      - name: 下载一年分钟行情
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+        run: |
+          python <<'PY'
+          import os
+          import pandas as pd
+          from datetime import datetime, timedelta, timezone
+          from alpaca.data.historical import StockHistoricalDataClient
+          from alpaca.data.requests import StockBarsRequest
+          from alpaca.data.timeframe import TimeFrame
+          from alpaca.data.enums import DataFeed, Adjustment
+
+          client = StockHistoricalDataClient(
+              os.environ["ALPACA_API_KEY"],
+              os.environ["ALPACA_SECRET_KEY"]
+          )
+
+          symbols = [
+              "QQQ", "SPY", "IWM", "DIA", "SOXX",
+              "NVDA", "MU", "META", "MSFT",
+              "AMD", "TSLA", "AAPL", "AVGO",
+              "GOOGL", "AMZN", "SPCX"
+          ]
+
+          end = datetime.now(timezone.utc) - timedelta(minutes=20)
+          start = end - timedelta(days=365)
+
+          os.makedirs("data", exist_ok=True)
+          report = []
+
+          for symbol in symbols:
+              try:
+                  request = StockBarsRequest(
+                      symbol_or_symbols=symbol,
+                      timeframe=TimeFrame.Minute,
+                      start=start,
+                      end=end,
+                      feed=DataFeed.IEX,
+                      adjustment=Adjustment.RAW
+                  )
+
+                  df = client.get_stock_bars(request).df
+
+                  if df.empty:
+                      raise ValueError("No data")
+
+                  df = df.reset_index()
+                  df["datetime_et"] = pd.to_datetime(
+                      df["timestamp"], utc=True
+                  ).dt.tz_convert("America/New_York")
+
+                  df = df.set_index("datetime_et")
+                  df = df.between_time(
+                      "09:30", "15:59"
+                  )
+                  df = df[df.index.dayofweek < 5]
+                  df = df.sort_index()
+                  df = df[~df.index.duplicated()]
+                  df = df.reset_index()
+
+                  if df.empty:
+                      raise ValueError("No regular session data")
+
+                  cols = [
+                      "datetime_et", "open", "high",
+                      "low", "close", "volume"
+                  ]
+
+                  df[cols].to_csv(
+                      f"data/{symbol}_1m_1year.csv",
+                      index=False
+                  )
+
+                  report.append({
+                      "symbol": symbol,
+                      "rows": len(df),
+                      "start": str(df.datetime_et.min()),
+                      "end": str(df.datetime_et.max()),
+                      "status": "OK"
+                  })
+
+                  print(symbol, len(df), "OK")
+
+              except Exception as e:
+                  report.append({
+                      "symbol": symbol,
+                      "status": type(e).__name__
+                  })
+                  print(symbol, "FAILED", type(e).__name__)
+
+          pd.DataFrame(report).to_csv(
+              "data/download_report.csv", index=False
+          )
+
+          if not any(r["status"] == "OK" for r in report):
+              raise RuntimeError("All downloads failed")
+          PY
+
+      - name: 保存全部CSV
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Stock-1min-History
+          path: data/
+          retention-days: 7
