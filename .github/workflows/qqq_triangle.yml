@@ -1,11 +1,11 @@
 name: QQQ 5m Stock-Pattern triangle
 
 "on":
-  schedule:
-    - cron: '31-56/5 9 * * 1-5'
-      timezone: 'America/New_York'
-    - cron: '1-56/5 10-15 * * 1-5'
-      timezone: 'America/New_York'
+  #   schedule:
+  #     - cron: '31-56/5 9 * * 1-5'
+  #       timezone: 'America/New_York'
+  #     - cron: '1-56/5 10-15 * * 1-5'
+  #       timezone: 'America/New_York'
   workflow_dispatch:
     inputs:
       mode:
