@@ -1,0 +1,126 @@
+name: MU AMD historical option backfill
+on:
+  push:
+    paths:
+      - '.github/workflows/mu_amd_option_backfill.yml'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'pilot or full (2026-10-26 to 2026-12-14, plus Sep 30 gap)'
+        type: choice
+        options:
+          - pilot
+          - full
+        default: pilot
+permissions:
+  contents: read
+concurrency:
+  group: mu-amd-option-backfill
+  cancel-in-progress: false
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Read historical option contracts and minute bars
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          MODE: ${{ inputs.mode || 'pilot' }}
+        run: |
+          python - <<'PY'
+          import os, json, csv, time, datetime as dt, urllib.request, urllib.parse, urllib.error
+          from zoneinfo import ZoneInfo
+          from pathlib import Path
+          tz=ZoneInfo("America/New_York")
+          headers={"APCA-API-KEY-ID":os.environ["ALPACA_API_KEY"],"APCA-API-SECRET-KEY":os.environ["ALPACA_SECRET_KEY"]}
+          assert all(headers.values()), "Alpaca credentials missing"
+          root=Path("option_backfill"); root.mkdir(exist_ok=True)
+          def get(url, params):
+              u=url+"?"+urllib.parse.urlencode(params)
+              for attempt in range(5):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(u,headers=headers),timeout=60) as f: return json.load(f)
+                  except urllib.error.HTTPError as e:
+                      if e.code in (429,500,502,503,504) and attempt<4:
+                          time.sleep(min(30, 3*2**attempt));continue
+                      raise RuntimeError("HTTP "+str(e.code)+" "+urllib.parse.urlsplit(url).path) from None
+                  except (TimeoutError,urllib.error.URLError):
+                      if attempt==4: raise
+                      time.sleep(3*(attempt+1))
+          def pages(url, params):
+              params=params.copy(); seen=set()
+              while True:
+                  obj=get(url,params);yield obj
+                  token=obj.get("next_page_token")
+                  if not token:return
+                  if token in seen:raise RuntimeError("repeated page token")
+                  seen.add(token); params["page_token"]=token
+          def market_times(date):
+              d=dt.date.fromisoformat(date)
+              early=date=="2026-11-27"
+              a=dt.datetime.combine(d,dt.time(9,30),tzinfo=tz)
+              b=dt.datetime.combine(d,dt.time(13 if early else 16,0),tzinfo=tz)
+              return a,b
+          def one(sym,date):
+              a,b=market_times(date)
+              p={"underlying_symbols":sym,"expiration_date":date,"status":"inactive","limit":10000}
+              contracts={}
+              for obj in pages("https://paper-api.alpaca.markets/v2/options/contracts",p):
+                  for c in obj.get("option_contracts") or []:
+                      if c["expiration_date"]==date and c.get("root_symbol",sym)==sym:
+                          contracts[c["symbol"]]=c
+              (root/f"{sym}_{date}_contracts.json").write_text(json.dumps(list(contracts.values())),encoding="utf-8")
+              if not contracts:return (0,0,0,"no_contracts_returned")
+              syms=sorted(contracts); rows=0; found=set(); seen=set()
+              with open(root/f"{sym}_{date}_bars.csv","w",newline="") as f:
+                  w=csv.writer(f)
+                  w.writerow(["ts","underlying","expiry","right","strike","open","high","low","close","volume","symbol","trade_count","vwap","source"])
+                  for i in range(0,len(syms),80):
+                      batch=syms[i:i+80]
+                      params={"symbols":",".join(batch),"timeframe":"1Min","start":a.isoformat(),"end":b.isoformat(),"limit":10000}
+                      for obj in pages("https://data.alpaca.markets/v1beta1/options/bars",params):
+                          for k,bars in (obj.get("bars") or {}).items():
+                              c=contracts[k]
+                              for x in bars:
+                                  ts=dt.datetime.fromisoformat(x["t"].replace("Z","+00:00"))
+                                  if not a<=ts<b or (k,x["t"]) in seen:continue
+                                  seen.add((k,x["t"])); found.add(k);rows+=1
+                                  w.writerow([x["t"],sym,date,c["type"][0].upper(),c["strike_price"],x["o"],x["h"],x["l"],x["c"],x["v"],k,x.get("n"),x.get("vw"),"alpaca_historical_bars_feed_unspecified"])
+              return len(contracts),len(found),rows,"ok" if rows else "no_bars"
+          mode=os.environ.get("MODE","pilot")
+          pilot=["2026-10-30","2026-11-30"]
+          if mode=="full":
+              start=dt.date(2026,10,26); end=dt.date(2026,12,14); dates=["2026-09-30"]
+              while start<=end:
+                  if start.weekday() in (0,2,4):dates.append(start.isoformat())
+                  start+=dt.timedelta(days=1)
+          else:dates=pilot
+          report=[]
+          for date in dates:
+              for sym in ["MU","AMD"]:
+                  try:
+                      n,k,r,status=one(sym,date)
+                      row=[sym,date,n,k,r,status]
+                  except Exception as e:
+                      row=[sym,date,0,0,0,str(e)[:250]]
+                  report.append(row)
+                  print(*row,flush=True)
+                  with open(root/"coverage.csv","w",newline="") as f:
+                      w=csv.writer(f);w.writerow(["underlying","date","contracts","contracts_with_bars","rows","status"]);w.writerows(report)
+                  if "HTTP 401" in row[-1] or "HTTP 403" in row[-1]: break
+              if any("HTTP 401" in row[-1] or "HTTP 403" in row[-1] for row in report):break
+          if not all(any(r[0]==s and r[4]>0 for r in report) for s in ["MU","AMD"]):
+              raise SystemExit("No usable bars for both symbols; coverage artifact explains why")
+          
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: MU-AMD-option-history-${{ inputs.mode || 'pilot' }}
+          path: option_backfill/
+          if-no-files-found: error
+          retention-days: 7
