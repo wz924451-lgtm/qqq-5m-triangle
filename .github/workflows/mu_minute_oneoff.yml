@@ -1,0 +1,69 @@
+name: MU minute history one-off
+on:
+  push:
+    paths:
+      - '.github/workflows/mu_minute_oneoff.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch MU historical stock bars
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+        run: |
+          python - <<'PY'
+          import os, urllib.parse, urllib.request, urllib.error, csv, json, datetime, time
+          from zoneinfo import ZoneInfo
+          assert os.environ.get("ALPACA_API_KEY") and os.environ.get("ALPACA_SECRET_KEY"), "Alpaca secrets unavailable"
+          tz=ZoneInfo("America/New_York")
+          headers={"APCA-API-KEY-ID":os.environ["ALPACA_API_KEY"],"APCA-API-SECRET-KEY":os.environ["ALPACA_SECRET_KEY"]}
+          def fetch(feed):
+              params={"timeframe":"1Min","start":"2026-07-06T13:30:00Z","end":"2026-12-14T21:00:00Z","feed":feed,"adjustment":"raw","limit":"10000","sort":"asc"}
+              out={}
+              while True:
+                  u="https://data.alpaca.markets/v2/stocks/MU/bars?"+urllib.parse.urlencode(params)
+                  req=urllib.request.Request(u,headers=headers)
+                  for attempt in range(4):
+                      try:
+                          with urllib.request.urlopen(req,timeout=60) as f: obj=json.load(f)
+                          break
+                      except urllib.error.HTTPError as e:
+                          if e.code in (429,500,502,503,504) and attempt<3: time.sleep(4*(attempt+1)); continue
+                          raise
+                  for b in obj.get("bars") or []:
+                      d=datetime.datetime.fromisoformat(b["t"].replace("Z","+00:00")).astimezone(tz)
+                      t=d.hour*60+d.minute
+                      end=780 if d.date()==datetime.date(2026,11,27) else 960
+                      if d.weekday()<5 and 570<=t<end: out[d.isoformat()]=[d.isoformat(),b["o"],b["h"],b["l"],b["c"],b["v"],feed]
+                  token=obj.get("next_page_token")
+                  if not token: break
+                  params["page_token"]=token
+              if not out: raise RuntimeError("Empty result")
+              return out
+          try:
+              feed="sip"
+              out=fetch(feed)
+          except urllib.error.HTTPError as e:
+              if e.code not in (401,403): raise
+              print("SIP unavailable, falling back to IEX")
+              feed="iex"
+              out=fetch(feed)
+          name="MU_1m_20260706_20261214_"+feed+".csv"
+          with open(name,"w",newline="") as f:
+              writer=csv.writer(f); writer.writerow(["datetime_et","open","high","low","close","volume","feed"]);writer.writerows(out[k] for k in sorted(out))
+          print("Feed:",feed,"rows:",len(out),"start:",min(out),"end:",max(out))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MU-minute-history-20260706-20261214
+          path: MU_1m_20260706_20261214_*.csv
+          if-no-files-found: error
+          retention-days: 1
