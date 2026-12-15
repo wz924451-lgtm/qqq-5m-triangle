@@ -29,7 +29,7 @@ jobs:
         env:
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
-          MODE: ${{ inputs.mode || 'pilot' }}
+          MODE: ${{ inputs.mode || 'full' }}
         run: |
           python - <<'PY'
           import os, json, csv, time, datetime as dt, urllib.request, urllib.parse, urllib.error
@@ -96,7 +96,7 @@ jobs:
           if mode=="full":
               start=dt.date(2026,10,26); end=dt.date(2026,12,14); dates=["2026-09-30"]
               while start<=end:
-                  if start.weekday() in (0,2,4):dates.append(start.isoformat())
+                  if start.weekday()<5:dates.append(start.isoformat())
                   start+=dt.timedelta(days=1)
           else:dates=pilot
           report=[]
@@ -120,7 +120,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: MU-AMD-option-history-${{ inputs.mode || 'pilot' }}
+          name: MU-AMD-option-history-${{ inputs.mode || 'full' }}
           path: option_backfill/
           if-no-files-found: error
           retention-days: 7
