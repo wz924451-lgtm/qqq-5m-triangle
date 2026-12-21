@@ -2,13 +2,17 @@ name: 成交额前500 · 双十字星高低位对照
 'on':
   workflow_dispatch:
     inputs:
+      validate:
+        description: '同时复测此前 252 个交易日，额外下载历史行情'
+        type: boolean
+        default: false
       baseline:
         description: '可填历史回测的运行编号，留空取最近一次成功回测'
         required: false
         type: string
   push:
     branches: [main]
-    paths: ['.github/workflows/doji500-levels.yml', 'doji500/levels.py']
+    paths: ['.github/workflows/doji500-levels.yml', 'doji500/levels.py', 'doji500/validate_levels.py']
 permissions:
   contents: read
   actions: read
@@ -16,7 +20,7 @@ jobs:
   compare:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
@@ -59,6 +63,12 @@ jobs:
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
         run: python -u doji500/levels.py
+      - name: Replay the preceding year with fixed levels and independent minute data
+        if: ${{ github.event_name == 'push' || inputs.validate }}
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+        run: python -u doji500/validate_levels.py
       - uses: actions/upload-artifact@v4
         with:
           name: doji500-levels-${{ github.run_id }}-${{ github.run_attempt }}
