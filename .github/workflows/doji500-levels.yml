@@ -1,0 +1,67 @@
+name: 成交额前500 · 双十字星高低位对照
+'on':
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: '可填历史回测的运行编号，留空取最近一次成功回测'
+        required: false
+        type: string
+  push:
+    branches: [main]
+    paths: ['.github/workflows/doji500-levels.yml', 'doji500/levels.py']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Locate existing study and most recent scan
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASELINE: ${{ inputs.baseline }}
+        run: |
+          if [[ -z "$BASELINE" ]]; then
+            BASELINE=$(gh run list --workflow doji500-backtest.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          fi
+          [[ "$BASELINE" =~ ^[0-9]+$ ]]
+          echo "base=$BASELINE" >> "$GITHUB_OUTPUT"
+          SCAN=$(gh run list --workflow doji500.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          if [[ "$SCAN" =~ ^[0-9]+$ ]]; then echo "scan=$SCAN" >> "$GITHUB_OUTPUT"; fi
+          echo "基准回测 $BASELINE，最近扫描 $SCAN" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.source.outputs.base }}
+          pattern: doji500-study-*
+          merge-multiple: true
+          path: previous
+      - uses: actions/download-artifact@v4
+        if: steps.source.outputs.scan != ''
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.source.outputs.scan }}
+          pattern: doji500-*
+          merge-multiple: true
+          path: recent
+      - run: python -m pip install -q 'pandas_market_calendars>=5,<6'
+      - name: Recheck pairs and preceding daily ranges from SIP
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+        run: python -u doji500/levels.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: doji500-levels-${{ github.run_id }}-${{ github.run_attempt }}
+          path: doji_output/
+          retention-days: 30
+          if-no-files-found: error
