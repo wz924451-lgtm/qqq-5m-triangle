@@ -1,0 +1,30 @@
+name: Historical stock move study 7d and 15d
+'on':
+  push:
+    branches: ['research/volatility-7-15-20261222']
+    paths: ['move_study/moves.py', '.github/workflows/move-research.yml']
+permissions:
+  contents: read
+jobs:
+  study:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -q 'pandas_market_calendars>=5,<6' 'numpy>=1.26' 'pandas>=2.2'
+      - name: Compute historical probabilities
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+        run: python -u move_study/moves.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: move-study-${{ github.run_id }}-${{ github.run_attempt }}
+          path: move_results/
+          if-no-files-found: error
+          retention-days: 7
