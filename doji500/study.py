@@ -1,5 +1,6 @@
 """Backtest a year of signals. Daily screen at t; execution uses t+1 minute bars only."""
 import json
+import os
 import statistics
 from collections import defaultdict
 from datetime import datetime, timedelta
@@ -88,13 +89,34 @@ def run():
         current = [r for r in rows if r["length"] == n]
         summary.append(metrics(str(n)+"d", current))
         if n == 2:
-            summary.append(metrics("2d_first_alert", [r for r in current if r["fresh"]]))
+            fresh = [r for r in current if r["fresh"]]
+            summary.append(metrics("2d_first_alert", fresh))
+            for direction in ("long", "short"):
+                summary.append(metrics("2d_first_"+direction,
+                                       [r for r in fresh if r.get("side")==direction]))
+            summary.append(metrics("2d_first_last_open", fresh, "last_open_net_pct"))
         for side in ("long", "short"):
             summary.append(metrics(str(n)+"d_"+side, [r for r in current if r.get("side")==side]))
         summary.append(metrics(str(n)+"d_last_minute_open", current, "last_open_net_pct"))
     writecsv("summary.csv", summary, list(summary[0]))
     for line in summary:
         print("RESULT", json.dumps(line))
+    if os.getenv("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as md:
+            print("## 成交额前500名的日线十字星回测", file=md)
+            print(f"信号日 {dates[-253][0]} 至 {dates[-2][0]}，按当日收盘重新排名。"
+                  "次日一分钟收盘确认后，下分钟开盘进场，收盘平仓，往返成本 0.05%。", file=md)
+            print("\n|形态|笔数|盈利笔数|胜率|笔均净收益|最差单笔|\n|---|---:|---:|---:|---:|---:|",file=md)
+            labels = {"2d_first_alert":"刚满两日，通知口径","2d_first_long":"其中向上突破",
+                      "2d_first_short":"其中向下突破","2d_first_last_open":"刚满两日，末分钟开盘平仓",
+                      "2d":"滚动两日，包含第三日","3d":"滚动三日"}
+            for m in summary:
+                if m["group"] in labels and m["trades"]:
+                    print(f'|{labels[m["group"]]}|{m["trades"]}|{m["wins"]}|{m["win_pct"]:.2f}%|'
+                          f'{m["mean_net_pct"]:+.3f}%|{m["worst_pct"]:+.2f}%|',file=md)
+            alert = next(x for x in summary if x["group"] == "2d_first_alert")
+            print(f'\n刚满两日共 {alert["events"]} 次，未触发或来不及进场 {alert["no_trade"]} 次，'
+                  f'缺少行情 {alert["missing"]} 次。样本使用当前上市名单，存在幸存者偏差。', file=md)
     if not signals or summary[0]["missing"] > 0.10 * len(signals):
         raise RuntimeError("Insufficient data. Inspect coverage before using these results.")
 
