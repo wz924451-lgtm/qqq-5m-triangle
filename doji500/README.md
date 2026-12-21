@@ -47,6 +47,8 @@
 
 positions.csv 和 level_summary.csv 分别是基准的逐笔位置与汇总，recent_positions.csv 是最近一次可用扫描的新形态。earlier_positions.csv 和 earlier_summary.csv 是较早区间。汇总中方向为 all 的行保留未触发和行情缺失数量，按方向拆分的行只统计已成交记录。
 
+earlier_coverage.csv 核对较早年份每一条信号的应有与实有分钟数。原因按全天无记录、缺开收盘、缺开盘、缺收盘、分钟覆盖率不足 90%、缺进场分钟的顺序归类，互不重复。earlier_complete_summary.csv 额外只用每一分钟均有记录的样本。若较早年份不合格信号多于 15%，任务发出警告并保留核查文件，入场条件、行情要求和成本假设保持原样。出现警告时需同时查看缺失比例和完整分钟子样本，避免把有数据的交易视为全部信号。
+
 本地离线测试使用 Python 3.12 运行 `python -m unittest discover -s doji500 -v`。
 
 数据说明见 [Alpaca 历史行情](https://docs.alpaca.markets/us/reference/stockbars)、[日线聚合规则](https://docs.alpaca.markets/us/docs/market-data-faq)、[Nasdaq Trader 证券目录](https://www.nasdaqtrader.com/trader.aspx?id=symboldirdefs)。
