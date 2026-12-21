@@ -1,0 +1,37 @@
+name: 成交额前500 · 连续十字星
+'on':
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/doji500.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify delayed SIP access without orders
+        env:
+          APCA_API_KEY_ID: ${{ secrets.ALPACA_API_KEY }}
+          APCA_API_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+        run: |
+          python - <<'PY'
+          import os, urllib.request, datetime, json
+          now = datetime.datetime.now(datetime.timezone.utc)
+          d = (now - datetime.timedelta(days=8)).date().isoformat()
+          headers = {k.replace('_','-'):os.environ[k] for k in ('APCA_API_KEY_ID','APCA_API_SECRET_KEY')}
+          req = urllib.request.Request('https://data.alpaca.markets/v2/stocks/bars?timeframe=1Day&symbols=AAPL,MSFT&feed=sip&start='+d, headers=headers)
+          with urllib.request.urlopen(req, timeout=30) as r:
+              assert len(json.load(r)['bars']) == 2
+          print('SIP data available.')
+          PY
+      - name: Verify designated Discord destination without sending
+        if: always()
+        env:
+          DOJI_DISCORD_WEBHOOK: ${{ secrets.DOJI_DISCORD_WEBHOOK }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+        run: python doji500/discord_alert.py check
