@@ -1,0 +1,40 @@
+name: 成交额前500 · 双十字星历史回测
+'on':
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/doji500-backtest.yml'
+      - 'doji500/study.py'
+      - 'doji500/market.py'
+permissions:
+  contents: read
+concurrency:
+  group: doji500-backtest
+  cancel-in-progress: true
+jobs:
+  backtest:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -q 'pandas_market_calendars>=5,<6'
+      - name: Roll top 500 on every session and replay next-day SIP minutes
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+        run: python -u doji500/study.py
+      - name: Save results only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: doji500-study-${{ github.run_id }}-${{ github.run_attempt }}
+          path: doji_output/
+          retention-days: 30
+          if-no-files-found: warn
