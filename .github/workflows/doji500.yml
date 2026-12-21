@@ -31,6 +31,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Check screening and execution rules offline
+        run: python -m unittest discover -s doji500 -v
       - name: Verify original channel or dedicated webhook without a test message
         id: route
         continue-on-error: ${{ github.event_name == 'push' || inputs.mode == 'preview' }}
@@ -38,6 +40,16 @@ jobs:
           DOJI_DISCORD_WEBHOOK: ${{ secrets.DOJI_DISCORD_WEBHOOK }}
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
         run: python doji500/discord_alert.py check
+      - name: Show the routing result in the run summary
+        if: ${{ always() }}
+        env:
+          OUTCOME: ${{ steps.route.outcome }}
+        run: |
+          if [ "$OUTCOME" = success ]; then
+            echo '已核对指定的 Discord Webhook。预览和回测不发送通知。' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo '未通过指定频道核对。请在 Actions Secrets 配置 DOJI_DISCORD_WEBHOOK。未发送通知。' >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Check calendar dependency
         if: ${{ !cancelled() && inputs.mode != 'check' }}
         id: install
@@ -50,6 +62,15 @@ jobs:
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
           MODE: ${{ github.event_name == 'schedule' && 'scheduled' || inputs.mode || 'preview' }}
         run: python -u doji500/notify.py "$MODE"
+      - name: Display the screening preview
+        if: ${{ !cancelled() && steps.screen.outputs.day }}
+        run: |
+          printf '\n### 本次筛选结果\n\n' >> "$GITHUB_STEP_SUMMARY"
+          if [ -s doji_output/preview.txt ]; then
+            cat doji_output/preview.txt >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo '本次无新增连续两天十字星。' >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Save today's ranks and preview without credentials
         if: ${{ !cancelled() && steps.screen.outputs.day }}
         uses: actions/upload-artifact@v4
