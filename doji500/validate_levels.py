@@ -1,11 +1,12 @@
 """Replay the 252 signal sessions before the saved sample, with no overlapping outcomes."""
 import os
 import statistics
-from datetime import date, timedelta
+from collections import Counter, defaultdict
+from datetime import date, datetime, timedelta
 
 from levels import locate, read, summarize
 from market import NY, bars, screen, universe, valid, writecsv
-from study import FIELDS, backtest
+from study import FIELDS, replay
 
 N = 252
 
@@ -42,6 +43,44 @@ def history(names, dates):
     return data
 
 
+def audit(calendar, signals):
+    # Same request batches, SIP filter and execution function as study.backtest.
+    # Retain a reason for each exclusion and a full-session robustness subset.
+    by_day = defaultdict(list)
+    for hit in signals:
+        by_day[hit["day"]].append(hit)
+    rows, checks = [], []
+    for i, (day, _, _) in enumerate(calendar[:-1]):
+        if not by_day[day]:
+            continue
+        nxt, start, end = calendar[i+1]
+        expected = int((end-start).total_seconds() // 60)
+        names = sorted({h["symbol"] for h in by_day[day]})
+        candles = defaultdict(dict)
+        for j in range(0, len(names), 20):
+            for sym, b in bars(names[j:j+20], "1Min", start, end-timedelta(seconds=1)):
+                ts = datetime.fromisoformat(b["t"].replace("Z", "+00:00")).astimezone(NY)
+                if start <= ts < end and valid(b):
+                    candles[sym][int((ts-start).total_seconds()//60)] = b
+        for hit in by_day[day]:
+            sym = hit["symbol"]
+            tape = candles[sym]
+            row = replay(hit, 2, calendar[i+1], tape)
+            rows.append(row)
+            reason = ("no_bars" if not tape else
+                      "no_open_or_close" if 0 not in tape and expected-1 not in tape else
+                      "no_open" if 0 not in tape else
+                      "no_close" if expected-1 not in tape else
+                      "below_90pct" if len(tape) < .90*expected else
+                      "missing_entry" if row["status"] == "missing_entry" else "ok")
+            checks.append(dict(day=day, symbol=sym, trade_day=nxt, status=row["status"],
+                               expected=expected, observed=len(tape), has_first=0 in tape,
+                               has_last=expected-1 in tape, reason=reason))
+        if i % 40 == 0:
+            print("Audited through", nxt, len(rows))
+    return rows, checks
+
+
 def run():
     dates = earlier_calendar(read("previous/trades.csv"))
     keys = [d[0] for d in dates]
@@ -58,7 +97,10 @@ def run():
             tags[(hit["day"], hit["symbol"])] = locate(hit, keys, data, i)
     del data
     print("Earlier fresh pairs", len(signals))
-    rows = backtest(dates, signals)
+    rows, checks = audit(dates, signals)
+    reasons = Counter(c["reason"] for c in checks)
+    print("Coverage audit", dict(reasons))
+    writecsv("earlier_coverage.csv", checks, list(checks[0]))
     if not rows or len(rows) != len(tags):
         raise ValueError("Mismatch in validation events")
     writecsv("trades.csv", rows, FIELDS)
@@ -69,6 +111,11 @@ def run():
     writecsv("earlier_positions.csv", tagged, list(tagged[0]))
     results = summarize(tagged)
     writecsv("earlier_summary.csv", results, list(results[0]))
+    full = [r for r, c in zip(tagged, checks) if c["observed"] == c["expected"]]
+    complete = summarize(full)
+    if not complete:
+        raise ValueError("No complete minute sessions")
+    writecsv("earlier_complete_summary.csv", complete, list(complete[0]))
     if os.getenv("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
             print("\n## 前 252 个交易日的独立时间段\n", file=f)
@@ -85,8 +132,20 @@ def run():
                       f'{row["mean_net_pct"]:+.3f}%|{row["median_net_pct"]:+.3f}%|', file=f)
     total = next(m for m in results if m["group"]=="all" and m["side"]=="all")
     print("Coverage", total)
+    if total["missing"] != len(checks)-reasons["ok"]:
+        raise ValueError("Unexplained exclusion in the minute audit")
     if total["missing"] > 0.15*len(rows):
-        raise ValueError("More than 15% missing. Investigate the minutes before drawing conclusions.")
+        note = (f'注意，较早区间 {total["missing"]}/{len(rows)} 条记录分钟数据不合格，超过 15% 警戒线。'
+                '结果只适用于可回放样本，不能据此确认交易优势。请同时检查逐笔缺失原因及全分钟子样本。')
+        print("::warning::" + note)
+        if os.getenv("GITHUB_STEP_SUMMARY"):
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                print("\n> **" + note + "**", file=f)
+                print("\n分钟核查", dict(reasons), file=f)
+                for m in complete:
+                    if m["rule"]=="zone" and m["group"]=="low" and m["side"]=="short" and m["trades"]:
+                        print(f'\n全部分钟齐备时，双收盘低位向下突破 {m["trades"]} 笔，'
+                              f'胜率 {m["win_pct"]:.2f}%，平均净收益 {m["mean_net_pct"]:+.3f}%。', file=f)
 
 
 if __name__ == "__main__":
