@@ -115,7 +115,8 @@ def enter(state,sym,spot,stamp,deadline,feed,plans):
 def scan(state,start,deadline):
     dates=sessions(20)
     if dates[-1][2]>=start:raise ValueError('ranking date')
-    ranked=compute(daily(universe(),dates),[d[0] for d in dates])[:50]
+    hist=daily(universe(),dates)
+    ranked=compute(hist,[d[0] for d in dates])[:50]
     names=[r['symbol'] for r in ranked]
     opens={s:b['o'] for s,b in bars(names,'1Min',start,start+timedelta(seconds=59)) if dt(b['t'])==start}
     if len(opens)<45:raise ValueError('opening SIP not yet available')
@@ -157,6 +158,9 @@ def settle(state,t,m,now):
 def monitor(state,now,calendar):
     for t in state['trades']:
         if t['status']!='open':continue
+        if t['deadline'] not in calendar:
+            t['status']='unpriced'
+            continue
         end=calendar[t['deadline']][1]
         if now>=end:
             # No retrospective fill. Retain the debit as reserved capital.
@@ -178,7 +182,7 @@ def monitor(state,now,calendar):
                         hours=calendar.get(str(ts.date()))
                         if not hours or not hours[0]<=ts<hours[1]:continue
                         t['cursor']=ts.isoformat()
-                        if b['h']>=1.15*t['spot'] or b['l']<=.85*t['spot']:
+                        if b['h']>=round(1.15*t['spot'],8) or b['l']<=round(.85*t['spot'],8):
                             t.update(reason='touch',trigger=(ts+timedelta(minutes=1)).isoformat())
                             break
                 if not t.get('reason') and now>=end-timedelta(minutes=20):
@@ -202,7 +206,9 @@ def report(state,day):
         realized=sum(t['pnl'] for t in closed)
         marked=[t['mark']['value']-t['paid'] for t in live if t.get('mark') and t['mark']['at'][:10]==day]
         floating=f"浮动 ${sum(marked):+.2f}" if len(marked)==len(live) else "浮动待核价"
-        lines.append(f"虚{g}% · 新开 {','.join(new) or '无'} · 持仓 {len(live)} · 已平 {len(closed)} · 累计已实现 ${realized:+.2f} · {floating} · 到期未核价 {missing}")
+        wins=sum(t['pnl']>0 for t in closed)
+        equity=f"${state['cash'][g]+sum(t['mark']['value'] for t in live):,.2f}" if not missing and len(marked)==len(live) else '待核'
+        lines.append(f"虚{g}% · 新开 {','.join(new) or '无'} · 持仓 {len(live)} · 已平 {len(closed)}（盈利{wins}） · 权益 {equity} · 累计已实现 ${realized:+.2f} · {floating} · 到期未核价 {missing}")
     common={}
     for t in state['trades']:
         if t['matched'] and t['status']=='closed':common.setdefault((t['day'],t['sym']),{})[t['group']]=t['pnl']
@@ -235,6 +241,9 @@ def run():
     checks=[v for k,v in state['checks'].items() if k.startswith(day)]
     if checks:
         print('Today checks',checks)
+    if any('quoted' in v for v in checks):
+        linescan=[v for v in checks if 'quoted' in v][-1]
+        msg+='\n最近一轮合格报价（成本过滤前） '+ ' / '.join(f"{g}%组 {linescan['quoted'][g]}只" for g in GROUPS)
     if not any('quoted' in v for v in checks):msg+='\n今日未获得有效开仓扫描，不能认定没有机会。'
     elif any(v.get('errors') for v in checks):msg+='\n部分期权链缺失。'
     with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:print(msg,file=f)
