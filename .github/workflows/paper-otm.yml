@@ -1,0 +1,77 @@
+name: 虚拟双买对比 · 5% 10% 15%
+'on':
+  schedule:
+    - cron: '32,48 9 * * 1-5'
+      timezone: America/New_York
+    - cron: '3,18,33,48 10-15 * * 1-5'
+      timezone: America/New_York
+    - cron: '55 12,15 * * 1-5'
+      timezone: America/New_York
+    - cron: '24,54 16 * * 1-5'
+      timezone: America/New_York
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/paper-otm.yml','doji500/paper_otm.py','doji500/check_paper.py']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: paper-otm-v1
+  cancel-in-progress: false
+jobs:
+  simulate:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run synthetic bookkeeping and execution tests
+        run: python doji500/check_paper.py
+      - name: Load latest ledger from this workflow on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions"
+          latest=$(gh api "$api/artifacts?name=paper-otm-v1&per_page=100" --jq '[.artifacts[] | select(.workflow_run.head_branch=="main" and .workflow_run.head_repository_id==.workflow_run.repository_id)] | sort_by(.id) | last | .workflow_run.id // empty')
+          if [[ -n "$latest" ]]; then
+            [[ "$latest" =~ ^[0-9]+$ ]]
+            source_path=$(gh api "$api/runs/$latest" --jq '.path')
+            [[ "$source_path" == '.github/workflows/paper-otm.yml' ]]
+            gh run download "$latest" --name paper-otm-v1 --dir paper
+            test -s paper/state.json
+            echo "Restored ledger from $latest"
+          else
+            prior=$(gh api "$api/workflows/paper-otm.yml/runs?branch=main&status=success&per_page=1" --jq '.total_count')
+            if [[ "$prior" != 0 ]]; then echo 'Missing historical ledger; refusing to reset balances.'; exit 1; fi
+            echo 'Initializing three virtual accounts'
+            mkdir -p paper
+            PYTHONPATH=doji500 python -c 'import paper_otm as p; p.FILE.write_text(p.json.dumps(p.initial()))'
+          fi
+      - run: python -m pip install -q 'pandas_market_calendars>=5,<6'
+      - name: Observe market data and simulate without order access
+        id: sim
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          SCHEDULED: ${{ github.event_name == 'schedule' }}
+        run: python -u doji500/paper_otm.py
+      - name: Send only the post-close simulation summary
+        if: steps.sim.outputs.report == 'yes'
+        env:
+          DOJI_DISCORD_WEBHOOK: ${{ secrets.DOJI_DISCORD_WEBHOOK }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+        run: python doji500/paper_otm.py report
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.sim.outcome == 'success'
+        with:
+          name: paper-otm-v1
+          path: paper/state.json
+          retention-days: 90
+          if-no-files-found: error
