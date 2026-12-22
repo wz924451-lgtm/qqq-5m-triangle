@@ -35,22 +35,60 @@ def detect(b):
         if not all(-c-k*i<=x['l']<=x['h']<=a+m*i for i,x in enumerate(b[-3:],n-3)):continue
         return n,a,m,c,k,apex
 
-def draw(sym,day,b,pattern):
+def hairs(b):
+    if len(b)<22:return False
+    for i in range(len(b)-3,len(b)):
+        x=b[i]
+        width=x['h']-x['l']
+        if width<=0 or abs(x['c']-x['o'])>.38*width:return False
+        atr=sum(max(b[j]['h'],b[j-1]['c'])-min(b[j]['l'],b[j-1]['c']) for j in range(i-13,i+1))/14
+        if width>.9*atr or x['v']>.85*sum(t['v'] for t in b[i-19:i+1])/20:return False
+    return True
+
+def blocked(b):
+    # User's 60-bar model: regress actual extreme coordinates of full 5-bar groups.
+    if len(b)<60 or not hairs(b):return
+    w=b[-60:]
+    def fit(field,select):
+        idx=[select(range(i,i+5),key=lambda j:w[j][field]) for i in range(0,53,5)]
+        mx=sum(idx)/len(idx)
+        my=sum(w[j][field] for j in idx)/len(idx)
+        slope=sum((j-mx)*(w[j][field]-my) for j in idx)/sum((j-mx)**2 for j in idx)
+        return my-slope*mx,slope
+    a,m=fit('h',max)
+    low,r=fit('l',min)
+    if m>=0 or r<=0 or a<=low:return
+    apex=(a-low)/(r-m)
+    width=(a-low)+(m-r)*59
+    if not 59<apex<=85 or width<=0 or width>.45*(a-low):return
+    tol=.25*width
+    if all(low+r*i-tol<=w[i]['c']<=a+m*i+tol for i in range(57,60)):
+        return 60,a,m,-low,-r,apex
+
+def draw(sym,day,b,pattern,method='A'):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     n,a,m,c,k,apex=pattern
     fig,ax=plt.subplots(figsize=(11,5),layout='constrained')
-    ax.axvspan(n-3.5,n-.5,color='#ffedac')
+    dark=method=='B'
+    if dark:
+        fig.set_facecolor('#131722')
+        ax.set_facecolor('#131722')
+        ax.tick_params(colors='white')
+        ax.xaxis.label.set_color('white')
+        ax.grid(color='#2a2e39',ls=':')
+    ax.axvspan(n-3.5,n-.5,color='#ffb74d' if dark else '#ffedac',alpha=.15 if dark else 1)
     for i,x in enumerate(b[-n:]):
         color='#058376' if x['c']>=x['o'] else '#d94858'
+        if dark and i>=n-3:color='#ffb74d'
         ax.vlines(i,x['l'],x['h'],color=color,lw=.9)
         ax.vlines(i,x['o'],x['c'],color=color,lw=320/n)
     for p,r in [(a,m),(-c,-k)]:
-        ax.plot([0,apex],[p,p+r*apex],color='#2258ce',lw=1.7)
+        ax.plot([0,apex],[p,p+r*apex],color=('#ff5252' if r<0 else '#00e676') if dark else '#2258ce',ls='--' if dark else '-',lw=1.7)
     for level in [max(x['h'] for x in b[-3:]),min(x['l'] for x in b[-3:])]:
-        ax.hlines(level,n-4,apex+2,color='#76530b',linestyles='--')
-    ax.set_title(f'{sym}   |   {day} ET   |   {n} bars   |   Last 3 highlighted',loc='left')
+        ax.hlines(level,n-4,apex+2,color='#ffb74d' if dark else '#76530b',linestyles='--')
+    ax.set_title(f'{method}  |  {sym}   |   {day} ET   |   {n} bars   |   Last 3 highlighted',loc='left',color='white' if dark else 'black')
     ax.set_xlabel('Bars from start')
     stream=io.BytesIO();fig.savefig(stream,dpi=130);plt.close(fig)
     return stream.getvalue()
@@ -88,19 +126,48 @@ def aggregate(parts,dates,hours):
             start=stop
     return out
 
-def signals(b,day):
+def signals(b,day,model=detect):
     # At most one new event per symbol and timeframe each day.
     for i in range(len(b),49,-1):
         if not b[i-1]['t'].startswith(day):break
-        pat=detect(b[:i])
-        if pat and not detect(b[:i-1]):
+        pat=model(b[:i])
+        if pat and not model(b[:i-1]):
             return b[:i],pat
+
+def events(b,day):
+    grouped={}
+    for tag,model in [('A',detect),('B',blocked)]:
+        hit=signals(b,day,model)
+        if hit:
+            seq,pat=hit
+            grouped.setdefault(seq[-1]['t'],(seq,{}))[1][tag]=pat
+    return list(grouped.values())
+
+def render(s,frame,segment,patterns):
+    hi=max(x['h'] for x in segment[-3:]);lo=min(x['l'] for x in segment[-3:])
+    stamp=segment[-1]['t']
+    lines=[f'**{s} · {frame} 三角末端三根毛 · {"+".join(patterns)}**  {stamp} 美东']
+    images=[]
+    for tag,pat in patterns.items():
+        n,*_,apex=pat
+        label='A 包络线' if tag=='A' else 'B 每5根取高低点'
+        lines.append(f'{label} · {n}根 · 收口 {(n-1)/apex:.1%} · 距交点 {apex-(n-1):.1f}根')
+        images.append(draw(s+'  '+frame,stamp,segment,pat,tag))
+    lines.append(f"收盘 {segment[-1]['c']:.4f} ｜ 三根上沿 {hi:.4f} ｜ 下沿 {lo:.4f} ｜ 方向待确认")
+    png=images[0]
+    if len(images)>1:
+        from PIL import Image
+        panels=[Image.open(io.BytesIO(x)).convert('RGB') for x in images]
+        combined=Image.new('RGB',(panels[0].width,sum(p.height for p in panels)))
+        combined.paste(panels[0]);combined.paste(panels[1],(0,panels[0].height))
+        buf=io.BytesIO();combined.save(buf,format='PNG');png=buf.getvalue()
+    return s,chr(10).join(lines),png
 
 def run(live):
     dates=sessions(260,live=live)
     if not dates:return
     days=[d[0] for d in dates];day=days[-1]
-    recent=daily(universe(),dates[-20:])
+    recent=daily(universe(),dates[-22:])
     names=[s for s,_ in rank(recent,days[-20:])]
     from concurrent.futures import ThreadPoolExecutor
     results=[]
@@ -110,15 +177,15 @@ def run(live):
             if valid(x):parts[s][datetime.fromisoformat(x['t'].replace('Z','+00:00')).astimezone(NY)]=x
         return parts
     def shortlist(group):
-        parts=intra(group,13)
+        parts=intra(group,15)
         pairs=[];ok=0
         for s in group:
-            sample=[recent[d][s] for d in days[-20:]]
-            if narrow(sample):pairs.append((s,'1D'))
+            sample=[recent[d][s] for d in days[-22:] if s in recent[d]]
+            if narrow(sample) or hairs(sample):pairs.append((s,'1D'))
             for h in [2,4]:
-                b=aggregate(parts[s],dates[-13:],h)
+                b=aggregate(parts[s],dates[-15:],h)
                 ok+=len(b)>=18
-                if any(narrow(b[:i]) for i in range(len(b),17,-1) if b[i-1]['t'].startswith(day)):
+                if any(narrow(b[:i]) or hairs(b[:i]) for i in range(len(b),17,-1) if b[i-1]['t'].startswith(day)):
                     pairs.append((s,str(h)+'H'))
         return pairs,ok
     def full(group):
@@ -140,8 +207,7 @@ def run(live):
                         b.append(history[s][d])
                     b.reverse()
                 else:b=aggregate(parts[s],dates[-130:],int(frame[0]))
-                event=signals(b,day)
-                if event:rows.append((s,frame,event))
+                for event in events(b,day):rows.append((s,frame,event))
         return rows
     with ThreadPoolExecutor(max_workers=8) as pool:
         checks=list(pool.map(shortlist,[names[i:i+20] for i in range(0,len(names),20)]))
@@ -151,15 +217,13 @@ def run(live):
         print('Checked 500, intraday series with 18+ candles',ok,'preselected',len(eligible),flush=True)
         if ok<900:raise RuntimeError('Insufficient recent history')
         jobs=list(pool.map(full,[eligible[i:i+3] for i in range(0,len(eligible),3)]))
+    counts={'A':0,'B':0,'both':0}
     for rows in jobs:
-        for s,frame,(segment,pat) in rows:
-            n,*_,apex=pat
-            hi=max(x['h'] for x in segment[-3:]);lo=min(x['l'] for x in segment[-3:])
-            stamp=segment[-1]['t']
-            msg=(f'**{s} · {frame} 三角末端三根毛**  {stamp} 美东\n'
-                 f'{segment[-n]["t"]} 起 · {n} 根K线 · 收口进度 {(n-1)/apex:.1%} · 单位时间缩量\n'
-                 f'三根上沿 {hi:.4f} ｜ 下沿 {lo:.4f} ｜ 信号形成时方向待确认')
-            results.append((s,msg,draw(s+'  '+frame,stamp,segment,pat)))
+        for s,frame,(segment,patterns) in rows:
+            for tag in patterns:counts[tag]+=1
+            counts['both']+=int(len(patterns)==2)
+            results.append(render(s,frame,segment,patterns))
+    print('Independent triggers',counts)
     print(day,'ranked',len(names),'fresh',len(results))
     for s,msg,png in results:
         print(msg)
