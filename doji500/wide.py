@@ -12,8 +12,8 @@ STATE=Path('.wide_state')
 URL='https://data.alpaca.markets/v1beta1/options/snapshots/'
 
 def chain(sym,spot,end,feed):
-    params=dict(feed=feed, limit=1000, strike_price_gte=round(spot*.89,3),
-        strike_price_lte=round(spot*1.11,3),expiration_date_gte=str(end.date()+timedelta(days=7)),
+    params=dict(feed=feed, limit=1000, strike_price_gte=round(spot*.93,3),
+        strike_price_lte=round(spot*1.07,3),expiration_date_gte=str(end.date()+timedelta(days=21)),
         expiration_date_lte=str(end.date()+timedelta(days=25)))
     result={}
     for _ in range(10):
@@ -30,7 +30,7 @@ def volumes(sym,spot,end,quotes):
         m=re.fullmatch(re.escape(sym)+r'(\d{6})[CP](\d{8})',code)
         if not m:continue
         expiry=datetime.strptime(m[1],'%y%m%d').date()
-        if abs(int(m[2])/1000/spot-1)<=.110001:
+        if abs(int(m[2])/1000/spot-1)<=.070001:
             codes.append(code)
     result={}
     for i in range(0,len(codes),100):
@@ -50,7 +50,7 @@ def volumes(sym,spot,end,quotes):
     return result
 
 
-MODES={'short':(7,14,'短期双买'),'spread':(21,25,'双向价差'),'move15':(21,25,'15日双买 · 目标±15%')}
+MODES={'move15':(21,25,'15日双买 · 目标±15%')}
 
 def pairs(sym,spot,start,deadline,now,quotes,vol,mode):
     low,high,_=MODES[mode]
@@ -230,7 +230,7 @@ def send():
     failures=[]
     for mode,item in s['alerts'].items():
         receipt=STATE/(s['day']+'-'+mode+'.ok')
-        if not item['count'] or receipt.exists():continue
+        if mode not in MODES or not item['count'] or receipt.exists():continue
         try:invoke(item['msg'])
         except RuntimeError:
             failures.append(mode)
