@@ -50,7 +50,7 @@ def volumes(sym,spot,end,quotes):
     return result
 
 
-MODES={'short':(7,14,'短期双买'),'spread':(21,25,'双向价差')}
+MODES={'short':(7,14,'短期双买'),'spread':(21,25,'双向价差'),'move15':(21,25,'15日双买 · 目标±15%')}
 
 def pairs(sym,spot,start,deadline,now,quotes,vol,mode):
     low,high,_=MODES[mode]
@@ -64,7 +64,7 @@ def pairs(sym,spot,start,deadline,now,quotes,vol,mode):
         if not low<=(exp-start.date()).days<=high:continue
         k=int(m[3])/1000
         if abs(k/spot-1)<=.03000001:near+=vol.get(code,0)
-        if not spread or exp>=deadline:
+        if mode=='short' or exp>=deadline:
             book.setdefault(exp,{'C':{},'P':{}})[m[2]][k]=(item,vol.get(code,0))
     if near<1000:return
     for exp,legs in book.items():
@@ -102,7 +102,7 @@ def pairs(sym,spot,start,deadline,now,quotes,vol,mode):
                 yield dict(exp=str(exp),ck=ck,pk=pk,call=prices[0],put=prices[1],
                            debit=debit,near=near,cv=counts[0],pv=counts[1],
                            cost=100*debit/spot,iv=50*sum(iv),time=min(ts).strftime('%H:%M:%S'),
-                           limit=100*min(1.08-ck/spot,pk/spot-.92))
+                           limit=6.0 if mode=='move15' else 100*min(1.08-ck/spot,pk/spot-.92))
                 continue
             ck,pk,sc,sp=strikes
             ca,pa,cb,pb=prices
@@ -119,7 +119,15 @@ def priority(x):
     volume=[x[k] for k in ('cv','pv','scv','spv') if k in x]
     return (x['cost']>=x['limit']-1e-9,x['cost']>2,-min(volume),-sum(volume),x['cost'])
 
-def select(rows):
+def closest(x,spot):
+    offsets=(abs(x['ck']/spot-1.05),abs(x['pk']/spot-.95))
+    return (x['cost']>6+1e-9, round(max(offsets),8),round(sum(offsets),8),
+            -min(x['cv'],x['pv']),x['cost'])
+
+def select(rows,mode):
+    if mode=='move15':
+        valid=[r for r in rows if r['cost']<=6+1e-9 and (r['pct'] is None or r['pct']<=30)]
+        return sorted(valid,key=lambda r:(r['pct'] is None,r['cost'],r['rank']))[:5]
     pool=[r for r in rows if r['cost']<r['limit']-1e-9 and
           (r['pct'] is None or r['pct']<=30)]
     return sorted(pool,key=lambda r:(r['cost']>2,r['pct'] is None,r['cost'],r['rank']))[:5]
@@ -174,7 +182,7 @@ def scan(mode):
             errors.append(sym)
             continue
         for strategy,rows in buckets.items():
-            best=min(pairs(sym,spot,start,deadline,stamp,quotes,vol,strategy),key=priority,default=None)
+            best=min(pairs(sym,spot,start,deadline,stamp,quotes,vol,strategy),key=(lambda x:closest(x,spot)) if strategy=="move15" else priority,default=None)
             if best is None:continue
             print('Best',strategy,sym,best['exp'],round(best['cost'],3))
             track=history.setdefault(strategy+'_'+feed+'_'+sym,{})
@@ -187,27 +195,29 @@ def scan(mode):
     alerts={}
     for strategy,rows in buckets.items():
         if rows:writecsv(strategy+'.csv',rows,list(rows[0]))
-        picks=select(rows)
+        picks=select(rows,strategy)
         print('Results',strategy,len(rows),'Picks',len(picks))
-        alerts[strategy]=dict(count=len(picks),msg=message(day,strategy,picks,preview,feed))
+        alerts[strategy]=dict(count=len(picks),msg=message(day,strategy,picks,preview,feed,deadline))
     (OUT/'preview.txt').write_text('\n\n'.join(x['msg'] for x in alerts.values()))
     (OUT/'screen.json').write_text(json.dumps(dict(day=day,alerts=alerts,history=history,preview=preview)))
     with open(os.environ['GITHUB_OUTPUT'],'a') as f:print('day='+day,file=f)
 
-def message(day,mode,picks,preview,feed):
+def message(day,mode,picks,preview,feed,deadline):
+    extended=mode=='move15'
+    target=.15 if extended else .08
     low,high,title=MODES[mode]
     lines=[f"**{title}** · {low}–{high}自然日 · {day} 美东 · {len(picks)}只",
            '每腿1张 · 买虚3%–7%'+(' · 卖虚9%–11% · 注意提前指派' if mode=='spread' else ' · 无卖腿'),
-           '触及±8%复核整组平仓价，留意到期日。仅提醒，不自动交易。',
+           (f'优先上下虚5% · 总成本≤6% · 首次触及±15%复核两腿平仓，最迟{deadline}退出。仅提醒，不监控或下单。' if extended else '触及±8%复核整组平仓价，留意到期日。仅提醒，不自动交易。'),
            '收盘测试' if preview else ('参考报价，请在券商核价' if feed=='indicative' else 'OPRA快照，请复核')]
     for x in picks:
         s=x['spot']
         ivtag='IV历史不足' if x['pct'] is None else f"IV分位{x['pct']:.0f}%"
-        legs=(f"买{x['ck']:g}C ｜ 买{x['pk']:g}P" if mode=='short' else
+        legs=(f"买{x['ck']:g}C ｜ 买{x['pk']:g}P" if mode!='spread' else
               f"买{x['ck']:g}C 卖{x['sc']:g}C ｜ 买{x['pk']:g}P 卖{x['sp']:g}P")
-        lines.append(f"**{x['symbol']}** 开盘{s:.2f} · 观察↑{s*1.08:.2f} ↓{s*.92:.2f} · {x['time']} ET\n"
+        lines.append(f"**{x['symbol']}** 开盘{s:.2f} · 观察↑{s*(1+target):.2f} ↓{s*(1-target):.2f} · {x['time']} ET\n"
             f"{x['exp']} {legs}\n"
-            f"净支出 ${100*x['debit']:.2f}/组 · {x['cost']:.2f}% {'优先' if x['cost']<=2 else '备选'} · 买腿IV{x['iv']:.1f}% · {ivtag}\n"
+            f"净支出 ${100*x['debit']:.2f}/组 · {x['cost']:.2f}% {'' if extended else ('优先' if x['cost']<=2 else '备选')} · 买腿IV{x['iv']:.1f}% · {ivtag}\n"
             f"到期盈亏平衡 {x['pk']-x['debit']:.2f} / {x['ck']+x['debit']:.2f}（未扣费）")
     msg='\n'.join(lines)
     return msg
