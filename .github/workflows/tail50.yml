@@ -1,0 +1,40 @@
+name: 日线、4小时、2小时 · 50根以上三角末端三根毛
+'on':
+  schedule:
+    - cron: '47 16 * * 1-5'
+      timezone: America/New_York
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/tail50.yml','doji500/tail50.py','doji500/check_tail50.py']
+permissions:
+  contents: read
+concurrency:
+  group: daily-tail50
+  cancel-in-progress: false
+jobs:
+  scan:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -q 'pandas_market_calendars>=5,<6' 'matplotlib>=3.8,<4'
+      - run: python doji500/check_tail50.py
+      - name: Check destination without posting
+        env:
+          DOJI_DISCORD_WEBHOOK: ${{ secrets.DOJI_DISCORD_WEBHOOK }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+        run: python doji500/discord_alert.py check
+      - name: Preview on push or manual run, alert on schedule only
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          DOJI_DISCORD_WEBHOOK: ${{ secrets.DOJI_DISCORD_WEBHOOK }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+        run: python -u doji500/tail50.py live
