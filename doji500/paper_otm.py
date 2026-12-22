@@ -9,6 +9,7 @@ from atr_alert import compute
 GROUPS=('5','10','15')
 FEE=.65
 SLIP=.01
+MAX_ENTRY_USD=300.00
 ROOT='https://data.alpaca.markets/v1beta1/options/snapshots'
 OUT=Path('paper')
 FILE=OUT/'state.json'
@@ -83,12 +84,12 @@ def choose(sym,spot,day,deadline,now,snap,vol):
                     debit=round(c['ask']+p['ask']+2*SLIP,4)
                     paid=round(100*debit+2*FEE,2)
                     distance=max(abs(c['dist']-int(g)),abs(p['dist']-int(g)))
-                    opts.append(((paid>spot*6+1e-8,distance,-min(c['volume'],p['volume']),paid),
+                    opts.append(((paid>MAX_ENTRY_USD,distance,-min(c['volume'],p['volume']),paid),
                         dict(exp=exp,c=c,p=p,paid=paid,iv=(c['iv']+p['iv'])/2,near=near)))
             if opts:plans[exp][g]=min(opts,key=lambda x:x[0])[1]
     if not plans:return {}
     # One expiration per symbol, maximizing cost-eligible coverage, then available groups.
-    exp=min(plans,key=lambda e:(-sum(x['paid']<=6*spot+1e-8 for x in plans[e].values()),-len(plans[e]),e))
+    exp=min(plans,key=lambda e:(-sum(x['paid']<=MAX_ENTRY_USD for x in plans[e].values()),-len(plans[e]),e))
     return plans[exp]
 
 def enter(state,sym,spot,stamp,deadline,feed,plans):
@@ -101,7 +102,7 @@ def enter(state,sym,spot,stamp,deadline,feed,plans):
         prior=[track[d] for d in sorted(track) if d<day][-60:]
         track[day]=x['iv']
         if len(prior)>=20 and sum(v<=x['iv'] for v in prior)/len(prior)>.30:continue
-        if x['paid']>6*spot+1e-8 or state['cash'][g]<x['paid']:continue
+        if x['paid']>MAX_ENTRY_USD or state['cash'][g]<x['paid']:continue
         if sum(t['day']==day and t['group']==g for t in state['trades'])>=5:continue
         state['cash'][g]=round(state['cash'][g]-x['paid'],2)
         buys.append(dict(group=g,day=day,sym=sym,spot=spot,entry=stamp.isoformat(),deadline=str(deadline),
@@ -204,7 +205,7 @@ def monitor(state,now,calendar):
             print('Missing update',t['sym'],t['group'])
 
 def report(state,day):
-    lines=[f'**虚拟双买对比 · {day} 美东**','每组初始 $10,000 ｜ 参考报价模拟，未下单']
+    lines=[f'**虚拟双买对比 · {day} 美东**',f'每笔双买含费 ≤ ${MAX_ENTRY_USD:.0f} ｜ 每组初始 $10,000 ｜ 参考报价模拟，未下单']
     for g in GROUPS:
         a=[t for t in state['trades'] if t['group']==g]
         closed=[t for t in a if t['status']=='closed']
