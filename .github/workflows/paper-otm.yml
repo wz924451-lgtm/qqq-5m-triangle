@@ -1,18 +1,18 @@
 name: 虚拟双买对比 · 5% 10% 15%
 'on':
-  schedule:
-    - cron: '32,48 9 * * 1-5'
-      timezone: America/New_York
-    - cron: '3,18,33,48 10-15 * * 1-5'
-      timezone: America/New_York
-    - cron: '55 12,15 * * 1-5'
-      timezone: America/New_York
-    - cron: '24,54 16 * * 1-5'
-      timezone: America/New_York
+  #   schedule:
+  #     - cron: '32,48 9 * * 1-5'
+  #       timezone: America/New_York
+  #     - cron: '3,18,33,48 10-15 * * 1-5'
+  #       timezone: America/New_York
+  #     - cron: '55 12,15 * * 1-5'
+  #       timezone: America/New_York
+  #     - cron: '24,54 16 * * 1-5'
+  #       timezone: America/New_York
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/paper-otm.yml','doji500/paper_otm.py','doji500/check_paper.py']
+  #   push:
+  #     branches: [main]
+  #     paths: ['.github/workflows/paper-otm.yml','doji500/paper_otm.py','doji500/check_paper.py']
 permissions:
   contents: read
   actions: read

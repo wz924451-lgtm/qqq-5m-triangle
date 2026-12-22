@@ -1,10 +1,10 @@
 name: 成交额前500 · 开盘双买 ±5% 观察
 'on':
-  schedule:
-    - cron: '32,48 9 * * 1-5'
-      timezone: America/New_York
-    - cron: '3 10 * * 1-5'
-      timezone: America/New_York
+  #   schedule:
+  #     - cron: '32,48 9 * * 1-5'
+  #       timezone: America/New_York
+  #     - cron: '3 10 * * 1-5'
+  #       timezone: America/New_York
   workflow_dispatch:
     inputs:
       mode:
@@ -13,9 +13,9 @@ name: 成交额前500 · 开盘双买 ±5% 观察
         required: true
         options: [preview, notify, check]
         default: preview
-  push:
-    branches: [main]
-    paths: ['.github/workflows/doji500.yml', 'doji500/wide.py', 'doji500/discord_alert.py', 'doji500/test_doji.py']
+  #   push:
+  #     branches: [main]
+  #     paths: ['.github/workflows/doji500.yml', 'doji500/wide.py', 'doji500/discord_alert.py', 'doji500/test_doji.py']
 permissions:
   contents: read
 concurrency:
