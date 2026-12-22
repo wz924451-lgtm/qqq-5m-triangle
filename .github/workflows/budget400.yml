@@ -1,0 +1,82 @@
+name: Read-only $400 option distance snapshot
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/budget400.yml']
+permissions:
+  contents: read
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -q 'pandas_market_calendars>=5,<6'
+      - working-directory: doji500
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+        run: |
+          python -u - <<'PY'
+          from paper_otm import *
+          import pandas_market_calendars as mc
+          now=clock()
+          day=now.date()
+          cal=mc.get_calendar("NYSE").schedule(start_date=day,end_date=day+timedelta(days=40))
+          assert cal.index[0].date()==day
+          start=cal.iloc[0].market_open.to_pydatetime().astimezone(NY)
+          deadline=cal.index[14].date()
+          ds=sessions(20)
+          assert ds[-1][2]<start
+          hist=daily(universe(),ds)
+          names=[r['symbol'] for r in compute(hist,[d[0] for d in ds])[:50]]
+          opens={s:b['o'] for s,b in bars(names,'1Min',start,start+timedelta(seconds=59)) if dt(b['t'])==start}
+          print('ASOF',now,deadline,len(opens))
+          feed='opra'
+          for sym in names:
+              S=opens.get(sym,0)
+              if S<=50:
+                  print('ROW',sym,S,'price_or_missing')
+                  continue
+              try:
+                  args=dict(limit=1000,strike_price_gte=round(.5*S,3),strike_price_lte=round(1.5*S,3),expiration_date_gte=str(max(day+timedelta(days=21),deadline)),expiration_date_lte=str(day+timedelta(days=25)))
+                  snaps={}
+                  for _ in range(20):
+                      def get():return json.loads(fetch(ROOT+'/'+sym+'?'+urlencode(dict(args,feed=feed)),True))
+                      try:page=get()
+                      except RuntimeError:
+                          if feed!='opra':raise
+                          feed='indicative'
+                          page=get()
+                      snaps.update(page['snapshots'] or {})
+                      if not page.get('next_page_token'):break
+                      args['page_token']=page['next_page_token']
+                  else:raise ValueError()
+                  t=clock()
+                  legs={'C':[],'P':[]}
+                  for code,item in snaps.items():
+                      m=re.fullmatch(re.escape(sym)+r'(\d{6})([CP])(\d{8})',code)
+                      q=quote(item,t,True)
+                      if not m or not q:continue
+                      k=int(m[3])/1000
+                      d=(k/S-1)*(100 if m[2]=='C' else -100)
+                      if 0<=d<=50:legs[m[2]].append((m[1],d,k,q['ask'],dt(q['t'])))
+                  pairs=[]
+                  for e,c,k,a,u in legs['C']:
+                      for f,p,l,b,v in legs['P']:
+                          if e!=f or abs(c-p)>2.000001 or abs((u-v).total_seconds())>120:continue
+                          cost=round((a+b+2*SLIP)*100+2*FEE,2)
+                          pairs.append((cost>400,max(c,p),abs(c-p),cost,e,k,l,a,b,c,p))
+                  if not pairs:print('ROW',sym,S,feed,'no_pair',len(snaps))
+                  elif min(pairs)[0]:print('ROW',sym,S,feed,'over',min(x[3] for x in pairs))
+                  else:
+                      _,_,_,cost,e,k,l,a,b,c,p=min(pairs)
+                      print('ROW',sym,S,feed,e,k,l,a,b,round(c,2),round(p,2),cost)
+              except Exception as err:print('ROW',sym,S,'error',type(err).__name__)
+          PY
