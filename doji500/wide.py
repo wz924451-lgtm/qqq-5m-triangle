@@ -14,7 +14,7 @@ URL='https://data.alpaca.markets/v1beta1/options/snapshots/'
 def chain(sym,spot,end,feed):
     params=dict(feed=feed, limit=1000, strike_price_gte=round(spot*.89,3),
         strike_price_lte=round(spot*1.11,3),expiration_date_gte=str(end.date()+timedelta(days=7)),
-        expiration_date_lte=str(end.date()+timedelta(days=14)))
+        expiration_date_lte=str(end.date()+timedelta(days=25)))
     result={}
     for _ in range(10):
         data=json.loads(fetch(URL+sym+'?'+urlencode(params),True))
@@ -50,33 +50,37 @@ def volumes(sym,spot,end,quotes):
     return result
 
 
-def pairs(sym,spot,start,deadline,now,quotes,vol):
+MODES={'short':(7,14,'短期双买'),'spread':(21,25,'双向价差')}
+
+def pairs(sym,spot,start,deadline,now,quotes,vol,mode):
+    low,high,_=MODES[mode]
+    spread=mode=='spread'
     book={}
     near=0
     for code,item in quotes.items():
         m=re.fullmatch(re.escape(sym)+r'(\d{6})([CP])(\d{8})',code)
         if not m:continue
         exp=datetime.strptime(m[1],'%y%m%d').date()
-        if not 7<=(exp-start.date()).days<=14:continue
+        if not low<=(exp-start.date()).days<=high:continue
         k=int(m[3])/1000
         if abs(k/spot-1)<=.03000001:near+=vol.get(code,0)
-        if exp>=deadline:
+        if not spread or exp>=deadline:
             book.setdefault(exp,{'C':{},'P':{}})[m[2]][k]=(item,vol.get(code,0))
     if near<1000:return
     for exp,legs in book.items():
         if not all(legs.values()):continue
-        groups=[[],[],[],[]]
+        groups=[[],[],[],[]] if spread else [[],[]]
         for side in 'CP':
             for k,(item,n) in legs[side].items():
                 distance=round((k/spot-1)*(1 if side=='C' else -1),9)
                 if n<100:continue
                 if .03<=distance<=.07:idx=0 if side=='C' else 1
-                elif .09<=distance<=.11:idx=2 if side=='C' else 3
+                elif spread and .09<=distance<=.11:idx=2 if side=='C' else 3
                 else:continue
                 groups[idx].append((k,item,n))
         if not all(groups):continue
-        print('Active four',sym,exp,[len(g) for g in groups])
-        usable=[[],[],[],[]]
+        print('Active',mode,sym,exp,[len(g) for g in groups])
+        usable=[[] for g in groups]
         for i,group in enumerate(groups):
             for k,item,n in group:
                 try:
@@ -90,7 +94,18 @@ def pairs(sym,spot,start,deadline,now,quotes,vol):
                     usable[i].append((k,n,t,q['ap'] if i<2 else q['bp'],iv))
                 except (KeyError,ValueError,TypeError,AttributeError):continue
         for combo in product(*usable):
-            (ck,pk,sc,sp),counts,ts,(ca,pa,cb,pb),iv=zip(*combo)
+            strikes,counts,ts,prices,iv=zip(*combo)
+            if not spread:
+                if (max(ts)-min(ts)).total_seconds()>120:continue
+                ck,pk=strikes
+                debit=round(sum(prices),6)
+                yield dict(exp=str(exp),ck=ck,pk=pk,call=prices[0],put=prices[1],
+                           debit=debit,near=near,cv=counts[0],pv=counts[1],
+                           cost=100*debit/spot,iv=50*sum(iv),time=min(ts).strftime('%H:%M:%S'),
+                           limit=100*min(1.08-ck/spot,pk/spot-.92))
+                continue
+            ck,pk,sc,sp=strikes
+            ca,pa,cb,pb=prices
             if (max(ts)-min(ts)).total_seconds()>120:continue
             debit=round(ca+pa-cb-pb,6)
             if not 0<debit<min(sc-ck,pk-sp):continue
@@ -101,7 +116,7 @@ def pairs(sym,spot,start,deadline,now,quotes,vol):
                        limit=100*min(1.08-ck/spot,pk/spot-.92,(sc-ck)/spot,(pk-sp)/spot))
 
 def priority(x):
-    volume=[x[k] for k in ('cv','pv','scv','spv')]
+    volume=[x[k] for k in ('cv','pv','scv','spv') if k in x]
     return (x['cost']>=x['limit']-1e-9,x['cost']>2,-min(volume),-sum(volume),x['cost'])
 
 def select(rows):
@@ -123,7 +138,8 @@ def scan(mode):
         start=today.iloc[0].market_open.to_pydatetime().astimezone(NY)
         if not 1<=(now-start).total_seconds()/60<=50:return
         dates=dates[-20:]
-    deadline=start.date()+timedelta(days=7)
+    cal=mcal.get_calendar('NYSE').schedule(start_date=day,end_date=start.date()+timedelta(days=40))
+    deadline=cal.index[14].date()
     prev=dates[-1][2]
     if prev.date()>=start.date():raise ValueError('Lookahead')
     data=daily(universe(),dates)
@@ -137,7 +153,7 @@ def scan(mode):
     hist=STATE/'iv.json'
     history=json.loads(hist.read_text()) if hist.exists() else {}
     feed='opra'
-    rows=[]
+    buckets={k:[] for k in MODES}
     errors=[]
     chains=covered=eligible=0
     for rank,sym in enumerate(names,1):
@@ -153,48 +169,65 @@ def scan(mode):
             vol=volumes(sym,spot,prev,quotes)
             chains+=bool(quotes)
             covered+=bool(vol)
-            best=min(pairs(sym,spot,start,deadline,close if preview else datetime.now(NY),quotes,vol),key=priority,default=None)
+            stamp=close if preview else datetime.now(NY)
         except (RuntimeError,ValueError,KeyError,TypeError):
             errors.append(sym)
             continue
-        if best is None:continue
-        print('Best four',sym,best['ck'],best['pk'],best['sc'],best['sp'],round(best['cost'],3))
-        track=history.setdefault('four_'+feed+'_'+sym,{})
-        prior=[track[d] for d in sorted(track) if d<day][-60:]
-        pct=100*sum(v<=best['iv'] for v in prior)/len(prior) if len(prior)>=20 else None
-        if not preview:track[day]=best['iv']
-        rows.append(dict(symbol=sym,spot=spot,rank=rank,pct=pct,feed=feed,**best))
-    print('Options',feed,'eligible',eligible,'chains',chains,'volume',covered,'pairs',len(rows),'errors',errors)
+        for strategy,rows in buckets.items():
+            best=min(pairs(sym,spot,start,deadline,stamp,quotes,vol,strategy),key=priority,default=None)
+            if best is None:continue
+            print('Best',strategy,sym,best['exp'],round(best['cost'],3))
+            track=history.setdefault(strategy+'_'+feed+'_'+sym,{})
+            prior=[track[d] for d in sorted(track) if d<day][-60:]
+            pct=100*sum(v<=best['iv'] for v in prior)/len(prior) if len(prior)>=20 else None
+            if not preview:track[day]=best['iv']
+            rows.append(dict(symbol=sym,spot=spot,rank=rank,pct=pct,feed=feed,**best))
+    print('Options',feed,'eligible',eligible,'chains',chains,'volume',covered,'errors',errors)
     if eligible and not covered:raise RuntimeError('No verified prior option volume')
-    if rows:writecsv('quotes.csv',rows,list(rows[0]))
-    picks=select(rows)
-    print('Picks',len(picks))
-    lines=[('收盘报价测试' if preview else '双向价差观察')+f' · {day} 美东 · {len(picks)}只',
-           '相对波幅前50 · 7–14自然日 · 每腿1张 · 买虚3%–7% / 卖虚9%–11%',
-           '触及±8%复核四腿平仓净报价，未触及也须关注到期前平仓及提前指派风险。仅提示，不监控或下单。',
-           '参考报价，须在券商核价。' if feed=='indicative' else 'OPRA快照，成交前需复核。']
+    alerts={}
+    for strategy,rows in buckets.items():
+        if rows:writecsv(strategy+'.csv',rows,list(rows[0]))
+        picks=select(rows)
+        print('Results',strategy,len(rows),'Picks',len(picks))
+        alerts[strategy]=dict(count=len(picks),msg=message(day,strategy,picks,preview,feed))
+    (OUT/'preview.txt').write_text('\n\n'.join(x['msg'] for x in alerts.values()))
+    (OUT/'screen.json').write_text(json.dumps(dict(day=day,alerts=alerts,history=history,preview=preview)))
+    with open(os.environ['GITHUB_OUTPUT'],'a') as f:print('day='+day,file=f)
+
+def message(day,mode,picks,preview,feed):
+    low,high,title=MODES[mode]
+    lines=[f"**{title}** · {low}–{high}自然日 · {day} 美东 · {len(picks)}只",
+           '每腿1张 · 买虚3%–7%'+(' · 卖虚9%–11% · 注意提前指派' if mode=='spread' else ' · 无卖腿'),
+           '触及±8%复核整组平仓价，留意到期日。仅提醒，不自动交易。',
+           '收盘测试' if preview else ('参考报价，请在券商核价' if feed=='indicative' else 'OPRA快照，请复核')]
     for x in picks:
         s=x['spot']
         ivtag='IV历史不足' if x['pct'] is None else f"IV分位{x['pct']:.0f}%"
+        legs=(f"买{x['ck']:g}C ｜ 买{x['pk']:g}P" if mode=='short' else
+              f"买{x['ck']:g}C 卖{x['sc']:g}C ｜ 买{x['pk']:g}P 卖{x['sp']:g}P")
         lines.append(f"**{x['symbol']}** 开盘{s:.2f} · 观察↑{s*1.08:.2f} ↓{s*.92:.2f} · {x['time']} ET\n"
-            f"{x['exp']} 买{x['ck']:g}C 卖{x['sc']:g}C ｜ 买{x['pk']:g}P 卖{x['sp']:g}P\n"
+            f"{x['exp']} {legs}\n"
             f"净支出 ${100*x['debit']:.2f}/组 · {x['cost']:.2f}% {'优先' if x['cost']<=2 else '备选'} · 买腿IV{x['iv']:.1f}% · {ivtag}\n"
             f"到期盈亏平衡 {x['pk']-x['debit']:.2f} / {x['ck']+x['debit']:.2f}（未扣费）")
     msg='\n'.join(lines)
-    (OUT/'preview.txt').write_text(msg)
-    (OUT/'screen.json').write_text(json.dumps(dict(day=day,msg=msg,history=history,count=len(picks),preview=preview)))
-    with open(os.environ['GITHUB_OUTPUT'],'a') as f:print('day='+day,file=f)
+    return msg
 
 def send():
     s=json.loads((OUT/'screen.json').read_text())
     if s['preview'] or s['day']!=str(datetime.now(NY).date()):raise ValueError('Preview or stale')
     STATE.mkdir(exist_ok=True)
     (STATE/'iv.json').write_text(json.dumps(s['history']))
-    receipt=STATE/(s['day']+'.ok')
-    if not s['count'] or receipt.exists():return
-    invoke(s['msg'])
-    receipt.write_text('confirmed')
-    print('Discord confirmed',s['day'],s['count'])
+    failures=[]
+    for mode,item in s['alerts'].items():
+        receipt=STATE/(s['day']+'-'+mode+'.ok')
+        if not item['count'] or receipt.exists():continue
+        try:invoke(item['msg'])
+        except RuntimeError:
+            failures.append(mode)
+            continue
+        receipt.write_text('confirmed')
+        print('Discord confirmed',mode,s['day'],item['count'])
+    if failures:raise RuntimeError('Unconfirmed: '+','.join(failures))
 
 if __name__=='__main__':
     if sys.argv[1]=='send':send()
