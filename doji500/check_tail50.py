@@ -27,22 +27,32 @@ print('2H/4H/1D checks passed')
 from tail50 import blocked,hairs,events,render
 from PIL import Image
 import io
-b=sample(60)
+b=sample(61)
 for i,x in enumerate(b):
     x['t']=str(i)
-    if i<57:x.update(h=120-.30*i,l=80+.30*i)
+    if i<58:x.update(h=120-.30*i,l=80+.30*i)
 b[-4]['v']=95
 assert hairs(b[-22:]) and not hairs(b[-21:])
-assert blocked(b)[0]==60 and not blocked(b[1:])
+assert blocked(b)[0]==61 and not blocked(b[1:])
 assert detect(b)
-both=events(b,'59')
+both=events(b,'60')
 assert len(both)==1 and set(both[0][1])=={'A','B'}
 _,msg,png=render('TEST','4H',*both[0])
 assert 'A+B' in msg and Image.open(io.BytesIO(png)).height==1300
 b[-1]['v']=95
-assert set(events(b,'59')[0][1])=={'B'}
+assert set(events(b,'60')[0][1])=={'B'}
 b[-1].update(v=80,o=99.1,c=100.9)
-assert set(events(b,'59')[0][1])=={'A'}
+assert set(events(b,'60')[0][1])=={'A'}
 b[-1].update(o=100,c=100,v=400)
-assert not events(b,'59')
+assert not events(b,'60')
 print('A/B and combined chart passed')
+
+for n in (62,83,120,250,251):
+    seq=sample(n)
+    for i,x in enumerate(seq[:-3]):
+        radius=20*(1-i/(n+8))
+        x.update(h=100+radius,l=100-radius,v=200)
+    assert blocked(seq)[0]==min(n,250)
+b[-1].update(o=99.9,c=100.1,v=80)
+assert blocked([dict(b[0],h=10000)]+b)[0]==61
+print('B dynamic window checks passed')

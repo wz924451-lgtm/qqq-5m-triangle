@@ -46,11 +46,17 @@ def hairs(b):
     return True
 
 def blocked(b):
-    # User's 60-bar model: regress actual extreme coordinates of full 5-bar groups.
-    if len(b)<60 or not hairs(b):return
-    w=b[-60:]
+    if len(b)<=60 or not hairs(b):return
+    # Longest qualifying window first, including the three confirmation bars.
+    for n in range(min(len(b),250),60,-1):
+        match=fit_blocks(b[-n:])
+        if match:return match
+
+def fit_blocks(w):
+    n=len(w)
+    # Full 5-bar groups only, excluding the last three bars.
     def fit(field,select):
-        idx=[select(range(i,i+5),key=lambda j:w[j][field]) for i in range(0,53,5)]
+        idx=[select(range(i,i+5),key=lambda j:w[j][field]) for i in range(0,n-7,5)]
         mx=sum(idx)/len(idx)
         my=sum(w[j][field] for j in idx)/len(idx)
         slope=sum((j-mx)*(w[j][field]-my) for j in idx)/sum((j-mx)**2 for j in idx)
@@ -59,11 +65,11 @@ def blocked(b):
     low,r=fit('l',min)
     if m>=0 or r<=0 or a<=low:return
     apex=(a-low)/(r-m)
-    width=(a-low)+(m-r)*59
-    if not 59<apex<=85 or width<=0 or width>.45*(a-low):return
+    width=(a-low)+(m-r)*(n-1)
+    if not n-1<apex<=n+25 or width<=0 or width>.45*(a-low):return
     tol=.25*width
-    if all(low+r*i-tol<=w[i]['c']<=a+m*i+tol for i in range(57,60)):
-        return 60,a,m,-low,-r,apex
+    if all(low+r*i-tol<=w[i]['c']<=a+m*i+tol for i in range(n-3,n)):
+        return n,a,m,-low,-r,apex
 
 def draw(sym,day,b,pattern,method='A'):
     import matplotlib
