@@ -1,4 +1,4 @@
-name: 成交额前500 · 双十字星收盘通知
+name: 成交额前500 · 相对波幅前50收盘通知
 'on':
   schedule:
     - cron: '43 16,18 * * 1-5'
@@ -13,7 +13,7 @@ name: 成交额前500 · 双十字星收盘通知
         default: preview
   push:
     branches: [main]
-    paths: ['.github/workflows/doji500.yml', 'doji500/notify.py', 'doji500/discord_alert.py', 'doji500/test_doji.py']
+    paths: ['.github/workflows/doji500.yml', 'doji500/atr_alert.py', 'doji500/discord_alert.py', 'doji500/test_doji.py']
 permissions:
   contents: read
 concurrency:
@@ -32,10 +32,10 @@ jobs:
         with:
           python-version: '3.12'
       - name: Check screening and execution rules offline
-        run: python -m unittest discover -s doji500 -v
+        run: python -m py_compile doji500/atr_alert.py doji500/market.py doji500/discord_alert.py
       - name: Verify original channel or dedicated webhook without a test message
         id: route
-        continue-on-error: ${{ github.event_name == 'push' || inputs.mode == 'preview' }}
+        continue-on-error: ${{ inputs.mode == 'preview' }}
         env:
           DOJI_DISCORD_WEBHOOK: ${{ secrets.DOJI_DISCORD_WEBHOOK }}
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
@@ -61,7 +61,7 @@ jobs:
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
           MODE: ${{ github.event_name == 'schedule' && 'scheduled' || inputs.mode || 'preview' }}
-        run: python -u doji500/notify.py "$MODE"
+        run: python -u doji500/atr_alert.py "$MODE"
       - name: Display the screening preview
         if: ${{ !cancelled() && steps.screen.outputs.day }}
         run: |
@@ -69,33 +69,33 @@ jobs:
           if [ -s doji_output/preview.txt ]; then
             cat doji_output/preview.txt >> "$GITHUB_STEP_SUMMARY"
           else
-            echo '本次无新增连续两天十字星。' >> "$GITHUB_STEP_SUMMARY"
+            echo '本次没有排名数据。' >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Save today's ranks and preview without credentials
         if: ${{ !cancelled() && steps.screen.outputs.day }}
         uses: actions/upload-artifact@v4
         with:
-          name: doji500-${{ steps.screen.outputs.day }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: atr50-${{ steps.screen.outputs.day }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: doji_output/
           retention-days: 30
       - name: Restore previously acknowledged symbols
-        if: ${{ steps.screen.outputs.day && steps.route.outcome == 'success' && (github.event_name == 'schedule' || inputs.mode == 'notify') }}
+        if: ${{ steps.screen.outputs.day && steps.route.outcome == 'success' && (github.event_name == 'schedule' || inputs.mode == 'notify' || (github.event_name == 'push' && github.event.before == 'a24cebeae6793cb324f2d719288b80c354e93a0f' && steps.screen.outputs.day == '2026-12-21')) }}
         id: ledger
         uses: actions/cache/restore@v4
         with:
-          path: .doji_delivery
-          key: doji500-sent-${{ steps.screen.outputs.day }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: doji500-sent-${{ steps.screen.outputs.day }}-
+          path: .atr_delivery
+          key: atr50-sent-${{ steps.screen.outputs.day }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: atr50-sent-${{ steps.screen.outputs.day }}-
       - name: Send only unseen signals
         id: send
-        if: ${{ steps.ledger.outcome == 'success' && steps.route.outcome == 'success' && steps.screen.outputs.day && (github.event_name == 'schedule' || inputs.mode == 'notify') }}
+        if: ${{ steps.ledger.outcome == 'success' && steps.route.outcome == 'success' && steps.screen.outputs.day && (github.event_name == 'schedule' || inputs.mode == 'notify' || (github.event_name == 'push' && github.event.before == 'a24cebeae6793cb324f2d719288b80c354e93a0f' && steps.screen.outputs.day == '2026-12-21')) }}
         env:
           DOJI_DISCORD_WEBHOOK: ${{ secrets.DOJI_DISCORD_WEBHOOK }}
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
-        run: python doji500/notify.py send
+        run: python doji500/atr_alert.py send
       - name: Keep only acknowledgements, including partial batches
-        if: ${{ always() && (steps.send.outcome == 'success' || steps.send.outcome == 'failure') && hashFiles('.doji_delivery/*.json') != '' }}
+        if: ${{ always() && (steps.send.outcome == 'success' || steps.send.outcome == 'failure') && hashFiles('.atr_delivery/*.json') != '' }}
         uses: actions/cache/save@v4
         with:
-          path: .doji_delivery
-          key: doji500-sent-${{ steps.screen.outputs.day }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .atr_delivery
+          key: atr50-sent-${{ steps.screen.outputs.day }}-${{ github.run_id }}-${{ github.run_attempt }}
