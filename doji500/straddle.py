@@ -63,7 +63,7 @@ def pairs(sym,spot,end,quotes,vol):
         try:
             legs=[book[k][cp][0] for cp in 'CP']
             cv,pv=[book[k][cp][1] for cp in 'CP']
-            if min(cv,pv)<500 or sum(vol.values())<5000:continue
+            if min(cv,pv)<100 or sum(vol.values())<1000:continue
             iv=[float(x['impliedVolatility']) for x in legs]
             q=[x['latestQuote'] for x in legs]
             ts=[datetime.fromisoformat(x['t'].replace('Z','+00:00')) for x in q]
@@ -72,7 +72,7 @@ def pairs(sym,spot,end,quotes,vol):
             if abs((ts[0]-ts[1]).total_seconds())>120:
                 continue
             if not all(0<x['bp']<=x['ap'] and x['as']>=1 and x['bs']>=1 and
-                       2*(x['ap']-x['bp'])/(x['ap']+x['bp'])<=.05+1e-12 for x in q):
+                       2*(x['ap']-x['bp'])/(x['ap']+x['bp'])<=.08+1e-12 for x in q):
                 continue
             c,p=[x['ap'] for x in q]
             yield dict(call_vol=cv,put_vol=pv,near_vol=sum(vol.values()),exp=str(exp),strike=k,call=c,put=p,cost=100*(c+p)/spot,iv=50*sum(iv))
@@ -132,8 +132,8 @@ def scan(mode):
     picks=select(rows)
     lines=[f"**双买观察 ｜ {day} 美东收盘 · {len(picks)} 只**",
         "成交额前500 → 相对波幅前20 → 股价>$50 · 21–30天平值跨式",
-        "按两腿卖价合计，优先低于6%，上限8%。每腿买卖价差≤中间价5%。",
-        "当日成交量 · 21–30天内行权价距现价±3%合计≥5000张，所选C/P各≥500张。",
+        "按两腿卖价合计，优先低于6%，上限8%。每腿买卖价差≤中间价8%。",
+        "当日成交量 · 21–30天内行权价距现价±3%合计≥1000张，所选C/P各≥100张。",
         f"通过股价筛选 {len(stocks)} 只，合格报价 {len(rows)} 只，接口失败 {len(errors)} 只。"]
     if feed=='indicative':lines.append('⚠ 含延迟或调整的参考报价，须在券商核价。')
     for x in picks:
