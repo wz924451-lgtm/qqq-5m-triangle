@@ -1,4 +1,5 @@
 """Research alerts only. No order API."""
+from itertools import product
 from datetime import datetime, timedelta
 import json, os, re, sys, math
 from pathlib import Path
@@ -64,24 +65,29 @@ def pairs(sym,spot,start,deadline,now,quotes,vol):
     if near<1000:return
     for exp,legs in book.items():
         if not all(legs.values()):continue
-        ck,pk=[min(legs[side],key=lambda k:abs(k-spot*t)) for side,t in [('C',1.05),('P',.95)]]
-        if max(abs(ck/spot-1.05),abs(pk/spot-.95))>.01000001:continue
-        (c,cv),(p,pv)=legs['C'][ck],legs['P'][pk]
-        if min(cv,pv)<100:continue
-        try:
-            iv=[float(x['impliedVolatility']) for x in (c,p)]
-            q=[x['latestQuote'] for x in (c,p)]
-            ts=[datetime.fromisoformat(x['t'].replace('Z','+00:00')).astimezone(NY) for x in q]
-            if not all(0<v<10 for v in iv):continue
-            if not all(start<=t<=now and (now-t).total_seconds()<=300 for t in ts):continue
-            if abs((ts[0]-ts[1]).total_seconds())>120:continue
-            if not all(0<x['bp']<=x['ap'] and min(x['bs'],x['as'])>=1 and
-                       2*(x['ap']-x['bp'])/(x['ap']+x['bp'])<=.08+1e-12 for x in q):continue
-            ca,pa=[x['ap'] for x in q]
-            yield dict(exp=str(exp),ck=ck,pk=pk,call=ca,put=pa,cv=cv,pv=pv,near=near,
-                       cost=100*(ca+pa)/spot,iv=50*sum(iv),time=min(ts).strftime('%H:%M:%S'),
-                       limit=100*min(1.08-ck/spot,pk/spot-.92))
-        except (KeyError,TypeError,AttributeError,ValueError):continue
+        calls=[(k,x) for k,x in legs['C'].items() if 1.03-1e-10<=k/spot<=1.07+1e-10 and x[1]>=100]
+        puts=[(k,x) for k,x in legs['P'].items() if .93-1e-10<=k/spot<=.97+1e-10 and x[1]>=100]
+        if calls and puts:print('Active legs',sym,exp,len(calls),len(puts))
+        for (ck,(c,cv)),(pk,(p,pv)) in product(calls,puts):
+            try:
+                iv=[float(x['impliedVolatility']) for x in (c,p)]
+                q=[x['latestQuote'] for x in (c,p)]
+                ts=[datetime.fromisoformat(x['t'].replace('Z','+00:00')).astimezone(NY) for x in q]
+                if not all(0<v<10 for v in iv):continue
+                if not all(start<=t<=now and (now-t).total_seconds()<=300 for t in ts):continue
+                if abs((ts[0]-ts[1]).total_seconds())>120:continue
+                if not all(0<x['bp']<=x['ap'] and min(x['bs'],x['as'])>=1 and
+                           2*(x['ap']-x['bp'])/(x['ap']+x['bp'])<=.08+1e-12 for x in q):continue
+                ca,pa=[x['ap'] for x in q]
+                yield dict(exp=str(exp),ck=ck,pk=pk,call=ca,put=pa,cv=cv,pv=pv,near=near,
+                           cost=100*(ca+pa)/spot,iv=50*sum(iv),time=min(ts).strftime('%H:%M:%S'),
+                           limit=100*min(1.08-ck/spot,pk/spot-.92))
+            except (KeyError,TypeError,AttributeError,ValueError):continue
+
+def priority(x):
+    return (x['cost']>=x['limit']-1e-9, x['cost']>2,
+            -min(x['cv'],x['pv']), -(x['cv']+x['pv']), x['cost'])
+
 
 def select(rows):
     pool=[r for r in rows if r['cost']<r['limit']-1e-9 and
@@ -138,7 +144,8 @@ def scan(mode):
             errors.append(sym)
             continue
         if not options:continue
-        best=min(options,key=lambda x:(x['cost']>=x['limit']-1e-9,x['cost']))
+        best=min(options,key=priority)
+        print('Best active pair',sym,best['ck'],best['pk'],best['cv'],best['pv'],round(best['cost'],3))
         track=history.setdefault(feed+'_'+sym,{})
         prior=[track[d] for d in sorted(track) if d<day][-60:]
         pct=100*sum(v<=best['iv'] for v in prior)/len(prior) if len(prior)>=20 else None
@@ -150,7 +157,7 @@ def scan(mode):
     picks=select(rows)
     print('Picks',len(picks))
     lines=[('仅用收盘报价测试，非开盘结果' if preview else '开盘双买观察')+f' · {day} 美东 · {len(picks)}只',
-           '前日相对波幅前50 · 开盘>$50 · 21–25自然日到期 · 上下约虚5%',
+           '前日相对波幅前50 · 开盘>$50 · 21–25自然日到期 · 上下各虚3%–7% · 优先活跃合约',
            f'第15个交易日 {deadline}。正股首次触及任一目标时观察两腿同时平仓，未触发则第15日退出。仅提示价位，不监控或下单。',
            '参考报价，务必在券商复核。' if feed=='indicative' else 'OPRA快照，成交前需复核。']
     for x in picks:
