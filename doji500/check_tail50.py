@@ -56,3 +56,18 @@ for n in (62,83,120,250,251):
 b[-1].update(o=99.9,c=100.1,v=80)
 assert blocked([dict(b[0],h=10000)]+b)[0]==61
 print('B dynamic window checks passed')
+from tail50 import diagnose
+b=sample(61)
+for i,x in enumerate(b):
+    x['t']=str(i)
+    if i<58:x.update(h=120-.30*i,l=80+.30*i)
+b[-4]['v']=95
+for flags in diagnose(b,'60').values():
+    assert flags=={'eligible','triangle','end','hairs','match'}
+b[-1]['v']=400
+for flags in diagnose(b,'60').values():
+    assert flags=={'eligible','triangle','end'}
+for x in b[:-3]:x['h']+=20;x['l']-=20
+for flags in diagnose(b,'60').values():
+    assert flags=={'eligible','triangle'}
+print('Independent stage tests passed')

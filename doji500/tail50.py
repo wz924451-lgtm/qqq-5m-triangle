@@ -19,20 +19,24 @@ def narrow(b):
     return True
 
 def detect(b):
-    if len(b)<50 or not narrow(b):return
+    if narrow(b):return envelope(b)
+
+def envelope(b,flags=None):
     for n in range(min(len(b),250),49,-1):
         pre=b[-n:-3]
         h=[x['h'] for x in pre];l=[-x['l'] for x in pre]
         a,m=edge(h);c,k=edge(l)
         if m>=0 or k>=0:continue
         apex=(a+c)/(-m-k)
-        if not n-1<apex or (n-3)/apex<.8:continue
+        if not n-1<apex:continue
         # Both edges must be approached early and late, before the last three bars.
         def supported(y,p,r):
             hits=[i for i,v in enumerate(y) if p+i*r-v<=.1*(a+c+i*(m+k))]
             return hits and hits[0]<=.2*(n-1) and hits[-1]>=.55*(n-1)
         if not supported(h,a,m) or not supported(l,c,k):continue
         if not all(-c-k*i<=x['l']<=x['h']<=a+m*i for i,x in enumerate(b[-3:],n-3)):continue
+        if flags is not None:flags.add('triangle')
+        if (n-3)/apex<.8:continue
         return n,a,m,c,k,apex
 
 def hairs(b):
@@ -46,13 +50,15 @@ def hairs(b):
     return True
 
 def blocked(b):
-    if len(b)<=60 or not hairs(b):return
+    if hairs(b):return blocks(b)
+
+def blocks(b,flags=None):
     # Longest qualifying window first, including the three confirmation bars.
     for n in range(min(len(b),250),60,-1):
-        match=fit_blocks(b[-n:])
+        match=fit_blocks(b[-n:],flags)
         if match:return match
 
-def fit_blocks(w):
+def fit_blocks(w,flags=None):
     n=len(w)
     # Full 5-bar groups only, excluding the last three bars.
     def fit(field,select):
@@ -66,10 +72,12 @@ def fit_blocks(w):
     if m>=0 or r<=0 or a<=low:return
     apex=(a-low)/(r-m)
     width=(a-low)+(m-r)*(n-1)
-    if not n-1<apex<=n+25 or width<=0 or width>.45*(a-low):return
+    if apex<=n-1 or width<=0:return
     tol=.25*width
     if all(low+r*i-tol<=w[i]['c']<=a+m*i+tol for i in range(n-3,n)):
-        return n,a,m,-low,-r,apex
+        if flags is not None:flags.add('triangle')
+        if apex<=n+25 and width<=.45*(a-low):
+            return n,a,m,-low,-r,apex
 
 def draw(sym,day,b,pattern,method='A'):
     import matplotlib
@@ -169,6 +177,49 @@ def render(s,frame,segment,patterns):
         buf=io.BytesIO();combined.save(buf,format='PNG');png=buf.getvalue()
     return s,chr(10).join(lines),png
 
+STAGES=('eligible','triangle','end','hairs','match','fresh')
+
+def diagnose(b,day):
+    # Count each stock once per timeframe. Test both conditions at the SAME close.
+    totals={}
+    for tag,minimum,geometry,test in [('A',50,envelope,narrow),('B',61,blocks,hairs)]:
+        flags=set()
+        for i in range(len(b),0,-1):
+            if not b[i-1]['t'].startswith(day):break
+            seq=b[:i]
+            small=test(seq)
+            if small:flags.add('hairs')
+            if i<minimum:continue
+            flags.add('eligible')
+            if 'end' in flags and not small:continue
+            if geometry(seq,flags):
+                flags.add('end')
+                if small:
+                    flags.add('match')
+                    break
+        totals[tag]=flags
+    return totals
+
+def report(day,stats):
+    lines=[f'## {day} 三角形分步统计（只）',
+           '每行按股票去重。日内检查当天各根已收盘K线，匹配要求同一时点。三根毛单独统计。','',
+           '|版本|周期|历史足够|三角|末端|三根毛|末端且三根毛|新增|末端未匹配|',
+           '|---|---|---:|---:|---:|---:|---:|---:|---:|']
+    for tag in ('A','B','全部'):
+        for frame in ('1D','4H','2H','合计'):
+            group=[(sym,flags) for (sym,f,t),flags in stats.items()
+                   if (tag=='全部' or tag==t) and (frame=='合计' or frame==f)]
+            sets=[{sym for sym,flags in group if k in flags} for k in STAGES]
+            ok,tri,end,hair,match,fresh=sets
+            assert fresh<=match<=end<=tri<=ok and match<=hair
+            row='|'+tag+'|'+frame+'|'+'|'.join(str(len(x)) for x in sets+[end-match])+'|'
+            print('DIAG',row)
+            lines.append(row)
+            if frame!='合计' and tag!='全部':
+                print('END_ONLY',tag,frame,','.join(sorted(end-match)))
+    if os.getenv('GITHUB_STEP_SUMMARY'):
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:print(chr(10).join(lines),file=f)
+
 def run(live):
     dates=sessions(260,live=live)
     if not dates:return
@@ -182,21 +233,10 @@ def run(live):
         for s,x in bars(group,'30Min',dates[-count][1],dates[-1][2]):
             if valid(x):parts[s][datetime.fromisoformat(x['t'].replace('Z','+00:00')).astimezone(NY)]=x
         return parts
-    def shortlist(group):
-        parts=intra(group,15)
-        pairs=[];ok=0
-        for s in group:
-            sample=[recent[d][s] for d in days[-22:] if s in recent[d]]
-            if narrow(sample) or hairs(sample):pairs.append((s,'1D'))
-            for h in [2,4]:
-                b=aggregate(parts[s],dates[-15:],h)
-                ok+=len(b)>=18
-                if any(narrow(b[:i]) or hairs(b[:i]) for i in range(len(b),17,-1) if b[i-1]['t'].startswith(day)):
-                    pairs.append((s,str(h)+'H'))
-        return pairs,ok
     def full(group):
-        daily_names=[s for s in group if (s,'1D') in candidates]
-        intraday_names=[s for s in group if (s,'2H') in candidates or (s,'4H') in candidates]
+        daily_names=intraday_names=group
+        stats={}
+        ok=0
         history={s:{} for s in daily_names}
         if daily_names:
             for s,x in bars(daily_names,'1Day',dates[0][1].replace(hour=0,minute=0),dates[-1][2]):
@@ -205,7 +245,6 @@ def run(live):
         rows=[]
         for s in group:
             for frame in ['1D','4H','2H']:
-                if (s,frame) not in candidates:continue
                 if frame=='1D':
                     b=[]
                     for d in reversed(days):
@@ -213,16 +252,20 @@ def run(live):
                         b.append(history[s][d])
                     b.reverse()
                 else:b=aggregate(parts[s],dates[-130:],int(frame[0]))
-                for event in events(b,day):rows.append((s,frame,event))
-        return rows
+                if frame!='1D':ok+=len(b)>=18
+                info=diagnose(b,day)
+                for tag,flags in info.items():stats[s,frame,tag]=flags
+                for event in events(b,day):
+                    for tag in event[1]:info[tag].add('fresh')
+                    rows.append((s,frame,event))
+        return rows,stats,ok
+    stats={};jobs=[];ok=0
     with ThreadPoolExecutor(max_workers=8) as pool:
-        checks=list(pool.map(shortlist,[names[i:i+20] for i in range(0,len(names),20)]))
-        candidates={p for pairs,_ in checks for p in pairs}
-        eligible=[s for s in names if any(p[0]==s for p in candidates)]
-        ok=sum(k for _,k in checks)
-        print('Checked 500, intraday series with 18+ candles',ok,'preselected',len(eligible),flush=True)
-        if ok<900:raise RuntimeError('Insufficient recent history')
-        jobs=list(pool.map(full,[eligible[i:i+3] for i in range(0,len(eligible),3)]))
+        for rows,batch,num in pool.map(full,[names[i:i+5] for i in range(0,len(names),5)]):
+            jobs.append(rows);stats.update(batch);ok+=num
+            if len(stats)%300==0:print('Checked',len(stats)//6,flush=True)
+    if ok<900:raise RuntimeError('Insufficient recent history')
+    report(day,stats)
     counts={'A':0,'B':0,'both':0}
     for rows in jobs:
         for s,frame,(segment,patterns) in rows:
