@@ -1,0 +1,52 @@
+name: 午后双波段三角 Pinbar 雷达 (30标的)
+on:
+  schedule:
+    - cron: '37 12 * * 1-5'
+      timezone: 'America/New_York'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'demo 模拟图 / test-notification 测试频道 / dry-run 行情不发通知 / live 午后监控'
+        type: choice
+        required: true
+        default: demo
+        options: [demo, test-notification, dry-run, live]
+
+permissions:
+  contents: read
+concurrency:
+  group: afternoon-radar-30
+  cancel-in-progress: false
+jobs:
+  radar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 235
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements-qqq.txt
+      - name: Install
+        run: python -m pip install -r requirements-qqq.txt
+      - name: Unit tests
+        run: python -m unittest -v test_afternoon_radar.py
+      - name: Scan
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          ALPACA_FEED: ${{ vars.ALPACA_FEED || 'iex' }}
+          AFTERNOON_RADAR_WEBHOOK: ${{ secrets.AFTERNOON_RADAR_WEBHOOK }}
+          MODE: ${{ inputs.mode || 'live' }}
+        run: python -u afternoon_radar.py --mode "$MODE"
+      - name: Upload review and demo
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: afternoon-radar-${{ github.run_id }}
+          path: |
+            afternoon_radar_events.csv
+            afternoon_radar_demo.png
+          if-no-files-found: ignore
+          retention-days: 7
