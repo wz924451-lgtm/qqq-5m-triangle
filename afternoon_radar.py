@@ -279,14 +279,20 @@ def send_discord(msg,png):
     data=b"".join([f"--{boundary}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n".encode(),payload,b"\r\n",
     f"--{boundary}\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"triangle.png\"\r\nContent-Type: image/png\r\n\r\n".encode(),png,
     f"\r\n--{boundary}--\r\n".encode()])
-    req=Request(url+"?wait=true",data=data,headers={"Content-Type":f"multipart/form-data; boundary={boundary}"},method="POST")
+    req=Request(url+"?wait=true",data=data,headers={"Content-Type":f"multipart/form-data; boundary={boundary}",
+        "User-Agent":"DiscordBot (https://github.com/wz924451-lgtm/qqq-5m-triangle, 1.0)"},method="POST")
     for attempt in range(3):
         try:
             with urlopen(req,timeout=15) as res:
                 if not json.load(res).get("id"): raise RuntimeError("Discord未确认消息ID")
             return
         except HTTPError as err:
-            if err.code!=429 or attempt==2: raise RuntimeError(f"Discord HTTP {err.code}") from None
+            if err.code!=429 or attempt==2:
+                # Log only numeric API error code, without URL/key or raw HTML.
+                try: api_code=json.load(err).get("code")
+                except Exception: api_code=None
+                extra=f" (Discord API code {api_code})" if isinstance(api_code,int) else ""
+                raise RuntimeError(f"Discord HTTP {err.code}"+extra) from None
             try: delay=min(10,float(json.load(err).get("retry_after",2)))
             except Exception: delay=2
             time.sleep(delay)
