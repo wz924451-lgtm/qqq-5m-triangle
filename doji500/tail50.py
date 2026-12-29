@@ -11,11 +11,15 @@ def edge(y):
     slope=sum((i-(n-1)/2)*a for i,a in enumerate(y))*12/(n*(n*n-1))
     return max(a-i*slope for i,a in enumerate(y)),slope
 
-def detect(b):
-    if len(b)<50:return
+def narrow(b):
+    if len(b)<18:return False
     w=[x['h']-x['l'] for x in b]
     if not (0<min(w[-3:]) and max(w[-3:])<=.8*sum(w[-18:-3])/15):return
     if not b[-3]['v']>b[-2]['v']>b[-1]['v']:return
+    return True
+
+def detect(b):
+    if len(b)<50 or not narrow(b):return
     for n in range(min(len(b),250),49,-1):
         pre=b[-n:-3]
         h=[x['h'] for x in pre];l=[-x['l'] for x in pre]
@@ -98,36 +102,65 @@ def run(live):
     days=[d[0] for d in dates];day=days[-1]
     recent=daily(universe(),dates[-20:])
     names=[s for s,_ in rank(recent,days[-20:])]
-    results=[];usable=dict.fromkeys(['1D','4H','2H'],0)
-    for i in range(0,500,40):
-        group=names[i:i+40]
-        history={s:{} for s in group}
+    from concurrent.futures import ThreadPoolExecutor
+    results=[]
+    def intra(group,count):
         parts={s:{} for s in group}
-        for s,x in bars(group,'1Day',dates[0][1].replace(hour=0,minute=0),dates[-1][2]):
-            if valid(x):history[s][x['t'][:10]]=dict(x,t=x['t'][:10])
-        for s,x in bars(group,'30Min',dates[-130][1],dates[-1][2]):
+        for s,x in bars(group,'30Min',dates[-count][1],dates[-1][2]):
             if valid(x):parts[s][datetime.fromisoformat(x['t'].replace('Z','+00:00')).astimezone(NY)]=x
-        for s,data in history.items():
-            dailybars=[]
-            for d in reversed(days):
-                if d not in data:break
-                dailybars.append(data[d])
-            dailybars.reverse()
-            for frame,b in [('1D',dailybars),('4H',aggregate(parts[s],dates[-130:],4)),('2H',aggregate(parts[s],dates[-130:],2))]:
-                usable[frame]+=len(b)>=50
+        return parts
+    def shortlist(group):
+        parts=intra(group,13)
+        pairs=[];ok=0
+        for s in group:
+            sample=[recent[d][s] for d in days[-20:]]
+            if narrow(sample):pairs.append((s,'1D'))
+            for h in [2,4]:
+                b=aggregate(parts[s],dates[-13:],h)
+                ok+=len(b)>=18
+                if any(narrow(b[:i]) for i in range(len(b),17,-1) if b[i-1]['t'].startswith(day)):
+                    pairs.append((s,str(h)+'H'))
+        return pairs,ok
+    def full(group):
+        daily_names=[s for s in group if (s,'1D') in candidates]
+        intraday_names=[s for s in group if (s,'2H') in candidates or (s,'4H') in candidates]
+        history={s:{} for s in daily_names}
+        if daily_names:
+            for s,x in bars(daily_names,'1Day',dates[0][1].replace(hour=0,minute=0),dates[-1][2]):
+                if valid(x):history[s][x['t'][:10]]=dict(x,t=x['t'][:10])
+        parts=intra(intraday_names,130) if intraday_names else {}
+        rows=[]
+        for s in group:
+            for frame in ['1D','4H','2H']:
+                if (s,frame) not in candidates:continue
+                if frame=='1D':
+                    b=[]
+                    for d in reversed(days):
+                        if d not in history[s]:break
+                        b.append(history[s][d])
+                    b.reverse()
+                else:b=aggregate(parts[s],dates[-130:],int(frame[0]))
                 event=signals(b,day)
-                if not event:continue
-                segment,pat=event
-                n,*_,apex=pat
-                hi=max(x['h'] for x in segment[-3:]);lo=min(x['l'] for x in segment[-3:])
-                stamp=segment[-1]['t']
-                msg=(f'**{s} · {frame} 三角末端三根毛**  {stamp} 美东\n'
-                     f'{segment[-n]["t"]} 起 · {n} 根K线 · 收口进度 {(n-1)/apex:.1%} · 单位时间缩量\n'
-                     f'三根上沿 {hi:.4f} ｜ 下沿 {lo:.4f} ｜ 信号形成时方向待确认')
-                results.append((s,msg,draw(s+'  '+frame,stamp,segment,pat)))
-        print('Checked',min(i+40,500),usable,flush=True)
-    print(day,'ranked',len(names),'50+ bars',usable,'fresh',len(results))
-    if min(usable.values())<400:raise RuntimeError('Insufficient history')
+                if event:rows.append((s,frame,event))
+        return rows
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        checks=list(pool.map(shortlist,[names[i:i+20] for i in range(0,len(names),20)]))
+        candidates={p for pairs,_ in checks for p in pairs}
+        eligible=[s for s in names if any(p[0]==s for p in candidates)]
+        ok=sum(k for _,k in checks)
+        print('Checked 500, intraday series with 18+ candles',ok,'preselected',len(eligible),flush=True)
+        if ok<900:raise RuntimeError('Insufficient recent history')
+        jobs=list(pool.map(full,[eligible[i:i+3] for i in range(0,len(eligible),3)]))
+    for rows in jobs:
+        for s,frame,(segment,pat) in rows:
+            n,*_,apex=pat
+            hi=max(x['h'] for x in segment[-3:]);lo=min(x['l'] for x in segment[-3:])
+            stamp=segment[-1]['t']
+            msg=(f'**{s} · {frame} 三角末端三根毛**  {stamp} 美东\n'
+                 f'{segment[-n]["t"]} 起 · {n} 根K线 · 收口进度 {(n-1)/apex:.1%} · 单位时间缩量\n'
+                 f'三根上沿 {hi:.4f} ｜ 下沿 {lo:.4f} ｜ 信号形成时方向待确认')
+            results.append((s,msg,draw(s+'  '+frame,stamp,segment,pat)))
+    print(day,'ranked',len(names),'fresh',len(results))
     for s,msg,png in results:
         print(msg)
         if live:
