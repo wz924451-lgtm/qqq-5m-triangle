@@ -176,9 +176,9 @@ def scan(mode):
     for x in picks:
         s=x['spot']
         ivtag='IV历史不足' if x['pct'] is None else f"IV分位{x['pct']:.0f}%"
-        lines.append(f"**{x['symbol']}** 开盘{s:.2f} · 观察↑{s*1.08:.2f} ↓{s*.92:.2f} · {x['time']} ET\\n"
-            f"{x['exp']} 买{x['ck']:g}C 卖{x['sc']:g}C ｜ 买{x['pk']:g}P 卖{x['sp']:g}P\\n"
-            f"净支出 ${100*x['debit']:.2f}/组 · {x['cost']:.2f}% · 买腿IV{x['iv']:.1f}% · {ivtag}\\n"
+        lines.append(f"**{x['symbol']}** 开盘{s:.2f} · 观察↑{s*1.08:.2f} ↓{s*.92:.2f} · {x['time']} ET\n"
+            f"{x['exp']} 买{x['ck']:g}C 卖{x['sc']:g}C ｜ 买{x['pk']:g}P 卖{x['sp']:g}P\n"
+            f"净支出 ${100*x['debit']:.2f}/组 · {x['cost']:.2f}% {'优先' if x['cost']<=2 else '备选'} · 买腿IV{x['iv']:.1f}% · {ivtag}\n"
             f"到期盈亏平衡 {x['pk']-x['debit']:.2f} / {x['ck']+x['debit']:.2f}（未扣费）")
     msg='\n'.join(lines)
     (OUT/'preview.txt').write_text(msg)
