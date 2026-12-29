@@ -16,7 +16,11 @@ def test():
     plans=p.choose('ABC',100,t.date(),dl,t,items,v)
     assert set(plans)=={'5','10','15'}
     assert not p.choose('ABC',100,t.date(),dl,t+timedelta(minutes=6),items,v)
-    assert not p.choose('ABC',100,t.date(),dl,t,items,{})
+    unh={k.replace('ABC','UNH'):dict(v,latestQuote=v['latestQuote'].copy()) for k,v in items.items()}
+    for vol in ({},{k:1 for k in unh}):
+        assert set(p.choose('UNH',100,t.date(),dl,t,unh,vol))==set(p.GROUPS)
+    for item in unh.values():item['latestQuote']['bp']=1.20
+    assert not p.choose('UNH',100,t.date(),dl,t,unh,{})
     fills=p.enter(state,'ABC',100,t,dl,'indicative',plans)
     assert len(fills)==3 and all(x['matched'] and x['paid']==303.30 for x in fills)
     assert not p.enter(state,'ABC',100,t,dl,'indicative',plans)

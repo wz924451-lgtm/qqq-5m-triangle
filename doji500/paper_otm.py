@@ -63,7 +63,6 @@ def choose(sym,spot,day,deadline,now,snap,vol):
         dist=round((k/spot-1)*(1 if m[2]=='C' else -1)*100,7)
         n=vol.get(code,0)
         if abs(dist)<=3:near+=n
-        if n<100:continue
         q=quote(item,now,True)
         if not q:continue
         try:iv=float(item.get('impliedVolatility'))
@@ -73,7 +72,6 @@ def choose(sym,spot,day,deadline,now,snap,vol):
             if abs(dist-int(g))<=2:
                 leg=dict(code=code,k=k,volume=n,iv=iv,dist=dist,**q)
                 book.setdefault(str(exp),{}).setdefault(g,{'C':[],'P':[]})[m[2]].append(leg)
-    if near<1000:return {}
     plans={}
     for exp,groups in book.items():
         plans[exp]={}
@@ -139,7 +137,9 @@ def scan(state,start,deadline):
                 if feed!='opra' or not any(str(n) in str(e) for n in [401,403,422]):raise
                 feed='indicative'
                 snap=chain(sym,spot,start.date(),deadline,feed)
-            vol=volumes(list(snap),dates[-1][2])
+            # Volume is only a tie-breaker. Require fresh two-sided quotes instead.
+            try:vol=volumes(list(snap),dates[-1][2])
+            except (RuntimeError,ValueError,KeyError,TypeError):vol={}
             stamp=clock()
             if stamp-start>timedelta(minutes=50):break
             plans=choose(sym,spot,start.date(),deadline,stamp,snap,vol)
