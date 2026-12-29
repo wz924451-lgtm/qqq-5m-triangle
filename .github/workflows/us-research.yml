@@ -35,10 +35,58 @@ jobs:
           def api(path):
               req=Request('https://api.github.com/'+path,headers={'Authorization':'Bearer '+os.environ['TOKEN'],'User-Agent':'daily-research'})
               with urlopen(req,timeout=16) as f:return json.load(f)
+          def review(body):
+              s=re.sub(r'[*_\x60]','',body.lower()).replace(',','')
+              lines=s.splitlines()
+              def metric(k,x):
+                  if re.fullmatch(r'(?:100(?:\.0+)?|[0-9]{1,2}(?:\.\d+)?)\s*%',x) and k=='w':return float(x[:-1])
+                  if k=='n' and re.fullmatch(r'\d{1,8}',x):return int(x)
+                  if k=='p' and re.fullmatch(r'\d{1,4}(?:\.\d+)?',x):return float(x)
+              def key(x):
+                  for k,p in [('w',r'win ?(?:rate|pct|%)|胜率|勝率'),('n',r'(?:total |closed )?trades|交易次数|交易笔数|笔数'),('p',r'profit factor|pf|盈利因子|获利因子')]:
+                      if re.fullmatch(p+r'(?: ?\(%\))?',x):return k
+              rows=[]
+              head=[]
+              for l in lines:
+                  if len(l)>1800 or l.count('|')<2:
+                      head=[]
+                      continue
+                  cells=[c.strip() for c in l.strip().strip('|').split('|')]
+                  if all(re.fullmatch('[-: ]*',c) for c in cells):continue
+                  if any(key(c)=='w' for c in cells):
+                      head=[key(c) for c in cells]
+                      continue
+                  if len(head)==len(cells) and head.count('w')==1:
+                      d={k:metric(k,c) for k,c in zip(head,cells) if k}
+                      sym=re.search(r'\b(spy|qqq|mnq|iwm|spx|nq|nvda|tsla|amd|mu)\b',l)
+                      if d.get('w') is not None:rows.append((sym[0].upper() if sym else '表内',d))
+              if not rows:
+                  rates=re.findall(r'(?:\bwin[ -]?rate|胜率|勝率)[ \t:：=]+(\d+(?:\.\d+)?\s*%)',s)
+                  if len(rates)==1:
+                      counts=re.findall(r'\b(\d+) (?:closed )?trades\b',s)
+                      pf=re.findall(r'profit factor[ :：=]+(\d+(?:\.\d+)?)',s)
+                      rows=[('正文',dict(w=metric('w',rates[0]),n=metric('n',counts[0]) if len(counts)==1 else None,p=metric('p',pf[0]) if len(pf)==1 else None))]
+              def fmt(v):return '未知' if v is None else str(v)
+              details=[]
+              for sym,d in rows[:2]:
+                  if d.get('w') is not None:details.append(f"{sym} 胜率{d['w']:g}% · {fmt(d.get('n'))}笔 · PF {fmt(d.get('p'))}")
+              info='；'.join(details) or '胜率/笔数/PF 未可靠提取，需看原表'
+              if len(rows)>2:info+='（仅前两行）'
+              if 'no demonstrated edge' in s:return -6,'暂跳过：作者未证实优势',info
+              if len(rows)!=1:return (1,'分组核对：不同结果不能混算',info) if details else (0,'待核实：缺可比统计',info)
+              d=rows[0][1]
+              if d.get('p') is not None and d['p']<=1:return -5,'暂跳过：PF不超过1',info
+              if not details or not d.get('n') or not d.get('p'):return 0,'待核实：指标不全',info
+              if d['n']<100:return -2,'样本偏少：不足100笔',info
+              if d['p']<1.2:return 1,'优势偏薄：检查成本',info
+              if d['w']>=70:return 7,'优先复核：达到70%筛选线，需查样本外',info
+              return 3,'备选：低于70%，检查盈亏分布',info
           def assess(name,body,paths):
               s=(name+' '+body).lower()
               if not re.search(r'\b(spy|qqq|iwm|spxw?|mnq|nasdaq|nvda|tsla|amd|mu|s&p ?500|us stocks?|us equities)\b|美股',s):return
               if not re.search(r'backtest|回测|out.of.sample|profit factor|win rate|백테스트',s):return
+              if re.search(r'markowitz|dca-rolling|dollar-cost averaging|portfolio optim',name.lower()+' '+s[:300]):return
+              if not re.search(r'0dte|intraday|opening range|day trad|minute|triangle|日内|分钟|三角|scalp|vwap|breakout|期权|options?',s):return
               code=any(p.endswith(('.py','.pine','.ipynb','.r','.jl','.cpp')) for p in paths)
               data=any(re.search(r'trade|ledger|backtest|result|scenario|report|performance',p) and p.endswith(('.csv','.parquet','.xlsx','.jsonl')) for p in paths)
               if not(code or data):return
@@ -64,16 +112,40 @@ jobs:
                   body=base64.b64decode(api(root+'readme')['content']).decode(errors='replace')[:40000]
                   tree=api(root+'git/trees/'+a['default_branch']+'?recursive=1')
                   v=assess(n,body,[x['path'].lower() for x in tree['tree'] if x['type']=='blob'])
-                  if v:hits.append((*v,n,a['id']))
+                  if v:
+                      grade,why,info=review(body)
+                      hits.append(((grade,v[0]),'**'+why+'**\n'+v[1]+'\n'+info,n,a['id']))
               except HTTPError as e:
                   if e.code!=404:errors+=1
               except (OSError,ValueError,KeyError):errors+=1
           top=sorted(hits,reverse=True)[:5]
-          msg='美股策略研究 | 近7天新仓库 · 初筛 '+str(min(len(pool),65))+' 个\n按资料完整度排序，未复跑，非交易信号。'
+          msg='**美股策略研究｜按复核优先级排序** · 扫描 '+str(min(len(pool),65))+' 个\n作者回测，未复跑。PF＝总盈利÷总亏损绝对值。优先线：胜率≥70%、≥100笔、PF≥1.2。'
           for _,label,n,i in top:
-              msg+='\n'+label+'\n<https://github.com/'+n+'>'
+              msg+='\n\n'+label+'\n<https://github.com/'+n+'>'
           if not top:msg+='\n本次未发现符合条件的新项目。'
-          if errors:msg+='\n部分查询未完成，请查看运行状态。'
+          if errors:msg+='\n部分查询未完成。'
+          if os.environ['GITHUB_EVENT_NAME']=='push' and os.environ.get('GITHUB_RUN_ATTEMPT')=='1' and json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())['head_commit']['message']=='Add Chinese research ratings and send first batch recap':
+              top=[]
+              msg="""**首批5项补评｜首看波动过滤，没有已核实的70%日内策略**
+          作者历史模拟，未独立复跑。PF＝总盈利÷总亏损绝对值。
+          
+          **1 首选研究｜开盘突破＋分时波动过滤＋VWAP**
+          MNQ 322笔，胜率59.63%，PF 1.45
+          SPY 213笔，胜率57.75%，PF 1.14
+          去掉最佳5笔后SPY转亏。优先研究MNQ的波动过滤，不能当QQQ期权胜率。
+          <https://github.com/Tok6Flow0/orb-noise-bands>
+          
+          **2 备选｜按开盘30分钟振幅划分行情**
+          MNQ模拟 2812笔，胜率42%，PF 1.26。2012–2020合计亏损，表现集中在后期。
+          <https://github.com/KennedyOdhiambo/opening-range>
+          
+          **3 跳过｜3分钟EMA9穿越VWAP**
+          样本外A版：QQQ 2232笔、胜率33.8%、PF 0.92；SPY 2248笔、胜率33.1%、PF 0.91。计成本后都亏损。
+          <https://github.com/rishi-shimpi/VWAP-EMA9/blob/main/results/m5_out_of_sample.md>
+          
+          **4–5 不适用｜Markowitz组合、ETF滚动定投**
+          没有可比的日内逐笔胜率，后续优先过滤这类项目。"""
+          msg=msg.replace('\n          ','\n')
           print(msg)
           with open(os.environ['GITHUB_STEP_SUMMARY'],'w') as f:f.write(msg.replace('\n','  \n'))
           if top or os.environ['GITHUB_EVENT_NAME']!='schedule' or errors:
