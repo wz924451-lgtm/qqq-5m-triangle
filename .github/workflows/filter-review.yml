@@ -1,0 +1,36 @@
+name: Review option screening stages
+'on':
+  push:
+    branches: ['research/check-option-filters-50938465991']
+    paths: ['.github/workflows/filter-review.yml']
+permissions:
+  contents: read
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -q 'pandas_market_calendars>=5,<6'
+      - run: |
+          python - <<'PY'
+          from pathlib import Path
+          s=Path('doji500/wide.py').read_text()
+          s=s.replace('    if near<1000:return',"""    print('DIAG',sym,'near',near,'exp',list(map(str,book)),flush=True)
+              if near<1000:return
+              print('PASS near',sym)""")
+          for before,name in [('        ck,pk=', 'expiry'), ('        (c,cv)', 'strike'), ('            iv=[','volume'),('            if not all(start','iv'),('            if abs((ts','time'),('            if not all(0<x','sync'),('            ca,pa','spread')]:
+              indent=before[:len(before)-len(before.lstrip())]
+              s=s.replace(before,indent+"print('PASS "+name+"',sym)"+chr(10)+before)
+          s=s.replace('        if min(cv,pv)<100:',"        print('LEGS',sym,ck,pk,cv,pv)"+chr(10)+"        if min(cv,pv)<100:")
+          Path('doji500/diag.py').write_text(s)
+          PY
+      - run: python -u doji500/diag.py preview
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
