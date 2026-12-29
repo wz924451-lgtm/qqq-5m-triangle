@@ -118,8 +118,16 @@ def scan(state,start,deadline):
     hist=daily(universe(),dates)
     ranked=compute(hist,[d[0] for d in dates])[:50]
     names=[r['symbol'] for r in ranked]
-    opens={s:b['o'] for s,b in bars(names,'1Min',start,start+timedelta(seconds=59)) if dt(b['t'])==start}
-    if len(opens)<45:raise ValueError('opening SIP not yet available')
+    try:
+        opens={s:b['o'] for s,b in bars(names,'1Min',start,start+timedelta(seconds=59)) if dt(b['t'])==start and b['o']>0}
+        if len(opens)<45:raise ValueError('opening SIP not yet available')
+    except (RuntimeError,ValueError) as exc:
+        # Test connectivity without replacing the required opening price.
+        print('Opening SIP unavailable',str(exc)[:85])
+        sym=names[0]
+        snap=chain(sym,hist[dates[-1][0]][sym]['c'],start.date(),deadline,'indicative')
+        print('Connectivity check only, option snapshots',len(snap),'no entries')
+        raise
     feed='opra';counts={g:0 for g in GROUPS};errors=[];eligible=0;fills=[]
     for sym in names:
         spot=opens.get(sym,0)
