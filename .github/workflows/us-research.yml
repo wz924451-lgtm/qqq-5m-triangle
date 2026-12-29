@@ -1,0 +1,86 @@
+name: US strategy research
+on:
+  schedule:
+    - cron: '17 0 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/us-research.yml']
+permissions:
+  contents: read
+concurrency:
+  group: daily-us-research
+  cancel-in-progress: false
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: seen.json
+          key: us-papers-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: us-papers-v1-
+      - name: Review public metadata and notify
+        shell: python
+        env:
+          TOKEN: ${{ github.token }}
+          HOOK: ${{ secrets.DISCORD_WEBHOOK || secrets.DOJI_DISCORD_WEBHOOK || secrets.AFTERNOON_RADAR_WEBHOOK }}
+        run: |
+          import os,json,re,time,base64,datetime as dt
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlencode
+          from urllib.error import HTTPError
+          def api(path):
+              req=Request('https://api.github.com/'+path,headers={'Authorization':'Bearer '+os.environ['TOKEN'],'User-Agent':'daily-research'})
+              with urlopen(req,timeout=16) as f:return json.load(f)
+          def assess(name,body,paths):
+              s=(name+' '+body).lower()
+              if not re.search(r'\b(spy|qqq|iwm|spxw?|mnq|nasdaq|nvda|tsla|amd|mu|s&p ?500|us stocks?|us equities)\b|美股',s):return
+              if not re.search(r'backtest|回测|out.of.sample|profit factor|win rate|백테스트',s):return
+              code=any(p.endswith(('.py','.pine','.ipynb','.r','.jl','.cpp')) for p in paths)
+              data=any(re.search(r'trade|ledger|backtest|result|scenario|report|performance',p) and p.endswith(('.csv','.parquet','.xlsx','.jsonl')) for p in paths)
+              if not(code or data):return
+              tags=[t for t,p in [('三角/收敛',r'triangle|三角|squeeze'),('末日',r'0dte|0-dte|当日到期'),('开盘突破',r'opening range|\borb\b'),('日内',r'intraday|日内'),('波动率',r'volatility|波动率'),('期权',r'options?|期权')] if re.search(p,s)]
+              oos=bool(re.search(r'out.of.sample|walk.forward|样本外',s))
+              return (3*data+2*code+2*oos+min(3,len(tags)), '、'.join(tags[:3] or ['美股研究'])+' | '+' / '.join(t for t,v in [('代码',code),('结果文件',data),('提及样本外',oos)] if v))
+          state=Path('seen.json')
+          seen=set(json.loads(state.read_text())) if state.exists() else set()
+          start=(dt.datetime.now(dt.timezone.utc)-dt.timedelta(days=7)).isoformat(timespec='seconds')
+          pool={}; errors=0
+          for term in ['0DTE','QQQ backtest','SPY backtest','intraday breakout','triangle stock','美股 回测','SPX options','US stocks backtest']:
+              try:
+                  res=api('search/repositories?'+urlencode(dict(q=term+' created:>='+start+' fork:false archived:false is:public size:>2',per_page=30,sort='updated')))
+                  for a in res['items']:
+                      if not a['private'] and not a['fork'] and a['id'] not in seen:pool[a['id']]=a
+              except (OSError,ValueError):errors+=1
+              time.sleep(2)
+          if errors==8:raise SystemExit('GitHub search unavailable')
+          hits=[]
+          for a in list(pool.values())[:65]:
+              n=a['full_name'];root='repos/'+n+'/'
+              try:
+                  body=base64.b64decode(api(root+'readme')['content']).decode(errors='replace')[:40000]
+                  tree=api(root+'git/trees/'+a['default_branch']+'?recursive=1')
+                  v=assess(n,body,[x['path'].lower() for x in tree['tree'] if x['type']=='blob'])
+                  if v:hits.append((*v,n,a['id']))
+              except HTTPError as e:
+                  if e.code!=404:errors+=1
+              except (OSError,ValueError,KeyError):errors+=1
+          top=sorted(hits,reverse=True)[:5]
+          msg='美股策略研究 | 近7天新仓库 · 初筛 '+str(min(len(pool),65))+' 个\n按资料完整度排序，未复跑，非交易信号。'
+          for _,label,n,i in top:
+              msg+='\n'+label+'\n<https://github.com/'+n+'>'
+          if not top:msg+='\n本次未发现符合条件的新项目。'
+          if errors:msg+='\n部分查询未完成，请查看运行状态。'
+          print(msg)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'w') as f:f.write(msg.replace('\n','  \n'))
+          if top or os.environ['GITHUB_EVENT_NAME']!='schedule' or errors:
+              hook=os.environ['HOOK']
+              if not hook:raise SystemExit('Missing Discord webhook')
+              try:
+                  req=Request(hook,data=json.dumps(dict(content=msg,allowed_mentions=dict(parse=[]))).encode(),headers={'Content-Type':'application/json','User-Agent':'DiscordBot (https://github.com, 1.0)'})
+                  with urlopen(req,timeout=20) as r:print('Discord HTTP',r.status)
+              except Exception as e:raise SystemExit('Discord delivery failed: '+str(getattr(e,'code','network')))
+          state.write_text(json.dumps(sorted(seen|{x[3] for x in top})))
