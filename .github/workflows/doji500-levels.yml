@@ -12,7 +12,7 @@ name: 成交额前500 · 双十字星高低位对照
         type: string
   push:
     branches: [main]
-    paths: ['.github/workflows/doji500-levels.yml', 'doji500/levels.py', 'doji500/validate_levels.py']
+    paths: ['doji500/levels.py', 'doji500/validate_levels.py']
 permissions:
   contents: read
   actions: read
@@ -39,7 +39,7 @@ jobs:
           fi
           [[ "$BASELINE" =~ ^[0-9]+$ ]]
           echo "base=$BASELINE" >> "$GITHUB_OUTPUT"
-          SCAN=$(gh run list --workflow doji500.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          SCAN=$(gh run list --workflow doji500.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true)
           if [[ "$SCAN" =~ ^[0-9]+$ ]]; then echo "scan=$SCAN" >> "$GITHUB_OUTPUT"; fi
           echo "基准回测 $BASELINE，最近扫描 $SCAN" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/download-artifact@v4
