@@ -197,6 +197,22 @@ def event(s,items):
     if d*(t1-px)<risk:return
     t2=targs[1] if len(targs)>1 else px+d*max(2*risk,d*(t1-px)+risk)
     return {"stage":"confirmed","symbol":s,"direction":d,"kind":kind,"level":float(k),"tf":tf,"price":px,"stop":float(stop),"target1":float(t1),"target2":float(t2),"target1_source":"关键位" if targs else "1R基准","target2_source":"关键位" if len(targs)>1 else "R基准","refs":refs,"relative":relative,"time":f.index[-1].isoformat()}
+def selected_event(e,items):
+    """Conservative secondary-watchlist gate; heuristic, not a validated win rate."""
+    if not e or e.get("stage")!="confirmed":return False
+    d=e["direction"]
+    if any(s not in items or bias(items[s][0])!=d for s in ("QQQ","SPY")):return False
+    if e.get("relative") is None or d*e["relative"]<.5:return False
+    risk=d*(e["price"]-e["stop"])
+    if risk<=0 or e["target1_source"]!="关键位" or d*(e["target1"]-e["price"])<2*risk:return False
+    # For secondary names require two distinct retests, not just one needle.
+    if "2次回踩确认" not in e["kind"]:return False
+    return True
+def prioritized_events(s,items,focus):
+    if not focus or s in focus:
+        return [dict(e,tier="core") for e in (pin_preview(s,items),event(s,items)) if e]
+    e=event(s,items)
+    return [dict(e,tier="selected")] if selected_event(e,items) else []
 def render(e,f):
     import matplotlib;matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -218,7 +234,7 @@ def msg(e):
           f"{e['tf']}关键位 {e['level']:.2f}｜针形收线 {e['price']:.2f}｜针尖失效位 {e['stop']:.2f}\n"
           f"同向：{' / '.join(e['same']) or '暂无'}；反向：{' / '.join(e['opposite']) or '暂无'}。\n"
           "首次针形预警，非入场确认；等待回踩不破或后续结构确认。未回测胜率。")
-    return (f"【3分钟关键位共振｜正股观察】{e['symbol']} {'偏多' if e['direction']==1 else '偏空'}\n"
+    return (f"【{'精选｜' if e.get('tier')=='selected' else ''}3分钟关键位共振｜正股观察】{e['symbol']} {'偏多' if e['direction']==1 else '偏空'}\n"
       f"美东 {t:%m/%d %H:%M}｜北京 {t.astimezone(BJ):%m/%d %H:%M}\n"
       f"{e['kind']}｜{e['tf']}关键位 {e['level']:.2f}\n"
       f"入场参考 {e['price']:.2f}｜结构失效 {e['stop']:.2f}｜风险 {r:.2f}\n"
@@ -252,7 +268,8 @@ def batch(func,symbols):
             except Exception as exc: print("unavailable:",fut[x],type(exc).__name__,flush=True)
     return out
 def run(args):
-    symbols=tuple(dict.fromkeys(args.symbols.split()+["QQQ","SPY","SOXX","^GSPC"]))
+    focus=set(args.focus.split())
+    symbols=tuple(dict.fromkeys(args.focus.split()+args.symbols.split()+["QQQ","SPY","SOXX","^GSPC"]))
     current=now();day=current.date()
     if current.weekday()>=5:return print("non-session")
     # No alerts absent same-day fresh bars; exchange holidays/early close also fail closed.
@@ -284,7 +301,7 @@ def run(args):
             if x is not None:items[s]=x
         print(f"{cutoff:%H:%M} ET closed 3m: {len(items)}/{len(symbols)} fresh",flush=True)
         for s in symbols:
-            for e in (pin_preview(s,items),event(s,items)):
+            for e in prioritized_events(s,items,focus):
                 if not e or (now()-cutoff).total_seconds()>MAX_AGE:continue
                 key=f"{s}:{e['direction']}:{e['stage']}";prev=seen.get(key)
                 if prev and (cutoff-datetime.fromisoformat(prev)).total_seconds()<1200:continue
@@ -296,7 +313,7 @@ def run(args):
         if args.once:return
         time.sleep(8)
 def main():
-    p=argparse.ArgumentParser();p.add_argument("--symbols",default=DEFAULT);p.add_argument("--live",action="store_true");p.add_argument("--once",action="store_true");p.add_argument("--run-minutes",type=int,default=0);p.add_argument("--test-notification",action="store_true");p.add_argument("--check-data",action="store_true");a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument("--symbols",default=DEFAULT);p.add_argument("--focus",default="",help="Space-separated priority symbols; others require strict confirmed setup");p.add_argument("--live",action="store_true");p.add_argument("--once",action="store_true");p.add_argument("--run-minutes",type=int,default=0);p.add_argument("--test-notification",action="store_true");p.add_argument("--check-data",action="store_true");a=p.parse_args()
     if a.test_notification:print(post("【监控测试｜非交易信号】3分钟关键位回踩/收缩共振雷达已连通；只发已确认信号，不自动下单。"));return
     if a.check_data:
         for s in ["QQQ","SOXX","MU"]:
