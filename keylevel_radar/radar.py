@@ -95,7 +95,7 @@ def pin(b,a,k):
     return 0
 def detect(f,keys,a):
     """A key-level pin then 1–2 separated retests OR triangle break near key. No lookahead."""
-    if len(f)<6 or not math.isfinite(a) or a<=0:return None
+    if len(f)<4 or not math.isfinite(a) or a<=0:return None
     b=f.iloc[-1];p=f.iloc[-2]
     for k,name in sorted(keys,key=lambda z:abs(z[0]-b.close)):
         for j in range(max(0,len(f)-7),len(f)-2):
@@ -159,6 +159,23 @@ def bias(f):
     if len(f)<4:return 0
     close=f.close.iloc[-1]; baseline=f.close.iloc[-4]
     return 1 if close>baseline and close>f.close.iloc[-3:].mean() else -1 if close<baseline and close<f.close.iloc[-3:].mean() else 0
+def pin_preview(s,items):
+    """Alert on the first completed 3m needle, not on an unfinished candle."""
+    if s not in items:return None
+    f,a,keys=items[s]
+    if f.empty or not math.isfinite(a) or a<=0:return None
+    b=f.iloc[-1]
+    refs=[MARKET.get(s,"QQQ")]+(["SOXX"] if s in SEMI and s!="SOXX" else [])
+    for k,name in sorted(keys,key=lambda z:abs(z[0]-b.close)):
+        if name.startswith("首5") and b.name.time()<tm(9,38):continue
+        d=pin(b,a,k)
+        if not d:continue
+        stop=float(b.low if d==1 else b.high)
+        if not (0<d*(b.close-stop)<=3*a):continue
+        same=[x for x in refs if x in items and bias(items[x][0])==d]
+        opposite=[x for x in refs if x in items and bias(items[x][0])==-d]
+        return {"stage":"pin","symbol":s,"direction":d,"kind":"首次3分钟Pin Bar","level":float(k),"tf":name,
+                "price":float(b.close),"stop":stop,"refs":refs,"same":same,"opposite":opposite,"time":b.name.isoformat()}
 def event(s,items):
     if s not in items:return None
     f,a,keys=items[s]; hit=detect(f,keys,a)
@@ -179,7 +196,7 @@ def event(s,items):
     t1=targs[0] if targs else px+d*risk
     if d*(t1-px)<risk:return
     t2=targs[1] if len(targs)>1 else px+d*max(2*risk,d*(t1-px)+risk)
-    return {"symbol":s,"direction":d,"kind":kind,"level":float(k),"tf":tf,"price":px,"stop":float(stop),"target1":float(t1),"target2":float(t2),"target1_source":"关键位" if targs else "1R基准","target2_source":"关键位" if len(targs)>1 else "R基准","refs":refs,"relative":relative,"time":f.index[-1].isoformat()}
+    return {"stage":"confirmed","symbol":s,"direction":d,"kind":kind,"level":float(k),"tf":tf,"price":px,"stop":float(stop),"target1":float(t1),"target2":float(t2),"target1_source":"关键位" if targs else "1R基准","target2_source":"关键位" if len(targs)>1 else "R基准","refs":refs,"relative":relative,"time":f.index[-1].isoformat()}
 def render(e,f):
     import matplotlib;matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -189,12 +206,18 @@ def render(e,f):
         col="#168f70" if b.close>=b.open else "#d95757"
         ax.vlines(i,b.low,b.high,color=col);ax.add_patch(Rectangle((i-.3,min(b.open,b.close)),.6,max(abs(b.close-b.open),b.close*.00002),color=col))
     for k,col,label in [("level","#e39b17","Key"),("price","#2769bb","Entry ref"),("stop","#d75757","Invalidation"),("target1","#229b69","Target 1"),("target2","#438c69","Target 2")]:
-        ax.axhline(e[k],color=col,ls="--",label=f"{label} {e[k]:.2f}")
+        if k in e:ax.axhline(e[k],color=col,ls="--",label=f"{label} {e[k]:.2f}")
     x=list(range(0,len(f),max(1,len(f)//6)));ax.set_xticks(x,[f.index[i].strftime("%H:%M") for i in x]);ax.legend(ncol=2,fontsize=8);ax.grid(alpha=.15)
     ax.set_title(f"{e['symbol']} | 3-minute closed bars | ET {f.index[-1]:%H:%M}")
     fig.tight_layout();buf=io.BytesIO();fig.savefig(buf,format="png",dpi=140);plt.close(fig);return buf.getvalue()
 def msg(e):
     t=datetime.fromisoformat(e["time"]);r=abs(e["price"]-e["stop"])
+    if e.get("stage")=="pin":
+        return (f"【3分钟Pin Bar首次预警｜正股观察】{e['symbol']} {'偏多针' if e['direction']==1 else '偏空针'}\n"
+          f"美东 {t:%m/%d %H:%M}｜北京 {t.astimezone(BJ):%m/%d %H:%M}\n"
+          f"{e['tf']}关键位 {e['level']:.2f}｜针形收线 {e['price']:.2f}｜针尖失效位 {e['stop']:.2f}\n"
+          f"同向：{' / '.join(e['same']) or '暂无'}；反向：{' / '.join(e['opposite']) or '暂无'}。\n"
+          "首次针形预警，非入场确认；等待回踩不破或后续结构确认。未回测胜率。")
     return (f"【3分钟关键位共振｜正股观察】{e['symbol']} {'偏多' if e['direction']==1 else '偏空'}\n"
       f"美东 {t:%m/%d %H:%M}｜北京 {t.astimezone(BJ):%m/%d %H:%M}\n"
       f"{e['kind']}｜{e['tf']}关键位 {e['level']:.2f}\n"
@@ -248,7 +271,7 @@ def run(args):
     while now()<deadline:
         current=now()
         elapsed=int((current-start-timedelta(seconds=18)).total_seconds()//180)
-        if elapsed<3 or elapsed==last: 
+        if elapsed<1 or elapsed==last: 
             if args.once:return print("no closed signal bar yet")
             time.sleep(8);continue
         cutoff=start+timedelta(minutes=3*elapsed)
@@ -261,15 +284,15 @@ def run(args):
             if x is not None:items[s]=x
         print(f"{cutoff:%H:%M} ET closed 3m: {len(items)}/{len(symbols)} fresh",flush=True)
         for s in symbols:
-            e=event(s,items)
-            if not e or (now()-cutoff).total_seconds()>MAX_AGE:continue
-            key=f"{s}:{e['direction']}";prev=seen.get(key)
-            if prev and (cutoff-datetime.fromisoformat(prev)).total_seconds()<1200:continue
-            print(json.dumps(e,ensure_ascii=False),flush=True)
-            if args.live:
-                # Record before send to avoid duplicate if network delivery is ambiguous.
-                seen[key]=cutoff.isoformat();statefile.write_text(json.dumps(seen))
-                print("posted",post(msg(e),render(e,items[s][0])),flush=True)
+            for e in (pin_preview(s,items),event(s,items)):
+                if not e or (now()-cutoff).total_seconds()>MAX_AGE:continue
+                key=f"{s}:{e['direction']}:{e['stage']}";prev=seen.get(key)
+                if prev and (cutoff-datetime.fromisoformat(prev)).total_seconds()<1200:continue
+                print(json.dumps(e,ensure_ascii=False),flush=True)
+                if args.live:
+                    # Separate cooldowns: initial warning never suppresses confirmation.
+                    seen[key]=cutoff.isoformat();statefile.write_text(json.dumps(seen))
+                    print("posted",post(msg(e),render(e,items[s][0])),flush=True)
         if args.once:return
         time.sleep(8)
 def main():

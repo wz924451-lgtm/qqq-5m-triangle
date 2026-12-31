@@ -1,7 +1,7 @@
 import unittest
 from datetime import datetime
 import pandas as pd
-from radar import ET,aggregate,pin,detect,event
+from radar import ET,aggregate,pin,detect,event,pin_preview,msg,render
 from sr_engine import levels_for
 class Tests(unittest.TestCase):
  def test_sr(self):
@@ -23,4 +23,12 @@ class Tests(unittest.TestCase):
   self.assertIsNotNone(h);self.assertEqual(h[0],1)
   f.loc[ix[3],'low']=99.4
   self.assertIsNone(detect(f,[(100.2,'30m')],1.))
+ def test_first_pin(self):
+  ix=pd.date_range('2026-12-31 09:33',periods=1,freq='3min',tz=ET)
+  f=pd.DataFrame([(100.5,100.6,99.5,100.6,1)],columns=['open','high','low','close','volume'],index=ix)
+  e=pin_preview('MU',{'MU':(f,1.,[(100.2,'盘前低')])})
+  self.assertIsNotNone(e);self.assertEqual(e['stage'],'pin');self.assertEqual(e['stop'],99.5)
+  self.assertIn('非入场确认',msg(e));self.assertGreater(len(render(e,f)),1000)
+  self.assertIsNone(event('MU',{'MU':(f,1.,[(100.2,'盘前低')])}))
+  self.assertIsNone(pin_preview('MU',{'MU':(f,1.,[(100.2,'首5分低')])}))
 if __name__=='__main__':unittest.main()
