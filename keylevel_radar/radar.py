@@ -1,0 +1,283 @@
+"""Closed-bar 3-minute key-level research alert. No order execution."""
+from __future__ import annotations
+import argparse, os, json, math, time, urllib.request, urllib.parse, urllib.error, io
+from datetime import datetime, timedelta, time as tm
+from zoneinfo import ZoneInfo
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+import numpy as np
+import pandas as pd
+from sr_engine import scan
+ET=ZoneInfo("America/New_York")
+BJ=ZoneInfo("Asia/Shanghai")
+HERE=Path(__file__).resolve().parent
+DEFAULT="QQQ SPY IWM MU SPCX AMD SOXX NVDA TSLA META MSFT AVGO AAPL AMZN GOOGL ORCL LITE COHR MRVL INTC CRDO LRCX AMAT KLAC NBIS CRWV PLTR MSTR SMH SOXL"
+SEMI=set("MU AMD NVDA AVGO LITE COHR MRVL INTC CRDO LRCX AMAT KLAC SOXX SOXL SMH".split())
+MARKET={"SPY":"QQQ","QQQ":"SPY","IWM":"SPY","^GSPC":"QQQ"}
+MAX_AGE=110
+COLS=["open","high","low","close","volume"]
+def now(): return datetime.now(ET)
+def fetch(symbol, interval, span, prepost=False):
+    for n in (1,2):
+        try:
+            url=f"https://query{n}.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol,safe='')}?"+urllib.parse.urlencode({"interval":interval,"range":span,"includePrePost":str(prepost).lower()})
+            with urllib.request.urlopen(urllib.request.Request(url,headers={"User-Agent":"Mozilla/5.0"}),timeout=12) as r:
+                x=json.load(r)["chart"]["result"][0]
+            if x["meta"]["dataGranularity"]!=interval: raise ValueError("granularity")
+            f=pd.DataFrame(x["indicators"]["quote"][0],index=pd.to_datetime(x["timestamp"],unit="s",utc=True).tz_convert(ET))
+            f=f.reindex(columns=COLS).dropna(subset=COLS[:4]).sort_index()
+            return f[~f.index.duplicated(keep="last")]
+        except Exception: pass
+    raise RuntimeError(f"{symbol} {interval} market data unavailable")
+def rth(f): return f.between_time("09:30","15:59")
+def aggregate(f, step, source=1):
+    """RTH, session-aligned and full groups only; timestamp = end."""
+    f=rth(f)
+    f=f[(f.index.second==0)&(f.index.microsecond==0)]
+    g=f.resample(f"{step}min",origin="start_day",offset="9h30min",closed="left",label="right")
+    out=g.agg({"open":"first","high":"max","low":"min","close":"last","volume":"sum"})
+    return out[g["close"].count()==step//source].dropna(subset=COLS[:4])
+def levels(f):
+    if len(f)<21:return []
+    # Same confirmed pivot 10/10, 20 pivots, 300-bar width 10%, top 5 strength>=2 as Futu.
+    f=f.tail(1200)
+    return scan(f.high.tolist(),f.low.tolist(),f.open.tolist(),f.close.tolist())[0]
+def static_levels(symbol,cutoff):
+    result=[]
+    for interval,span in [("30m","60d"),("1d","5y")]:
+        try:
+            f=fetch(symbol,interval,span)
+            if interval=="30m":
+                f=f[f.index+pd.Timedelta(minutes=30)<=cutoff]
+                for name, x in [("30m",rth(f)),("2h",aggregate(f,120,30))]:
+                    result += [(v,name) for v in levels(x)]
+            else:
+                f=f[f.index.date<cutoff.date()]
+                result += [(v,"日线") for v in levels(f)]
+                for name, freq in [("周线","W-FRI"),("月线","ME")]:
+                    try:
+                        a=f.resample(freq).agg({"open":"first","high":"max","low":"min","close":"last","volume":"sum"}).dropna(subset=COLS[:4])
+                        a=a[a.index.date<cutoff.date()]
+                        result += [(v,name) for v in levels(a)]
+                    except Exception: pass
+        except RuntimeError: pass
+    return result
+def atr(f):
+    tr=pd.concat([f.high-f.low,(f.high-f.close.shift()).abs(),(f.low-f.close.shift()).abs()],axis=1).max(axis=1)
+    return tr.ewm(alpha=1/14,adjust=False,min_periods=14).mean()
+def pivots(f,p=2):
+    a=[]
+    for i in range(p,len(f)-p):
+        h=f.high.iloc[i];l=f.low.iloc[i]
+        if h>=f.high.iloc[i-p:i].max() and h>f.high.iloc[i+1:i+p+1].max():a.append((i,h,1))
+        if l<=f.low.iloc[i-p:i].min() and l<f.low.iloc[i+1:i+p+1].min():a.append((i,l,-1))
+    return a
+def triangle(f,a):
+    # Only pivots confirmed BEFORE breakout bar, genuinely converging with declining highs/rising lows.
+    if len(f)<12:return None
+    x=f.iloc[-26:-1]; ps=pivots(x)
+    hi=[(i,v) for i,v,d in ps if d==1];lo=[(i,v) for i,v,d in ps if d==-1]
+    if len(hi)<2 or len(lo)<2:return None
+    h1,h2=hi[-2:]; l1,l2=lo[-2:]
+    if h2[1]>=h1[1] or l2[1]<=l1[1]:return None
+    def line(p,q,t):return p[1]+(q[1]-p[1])*(t-p[0])/(q[0]-p[0])
+    end=len(x);u=line(h1,h2,end);l=line(l1,l2,end)
+    begin=max(h1[0],l1[0]);gap0=line(h1,h2,begin)-line(l1,l2,begin)
+    if not (0<u-l<=gap0*.70 and u-l<=2.5*a):return None
+    b=f.iloc[-1];prev=f.iloc[-2]
+    if b.close>u+.1*a and prev.close<=line(h1,h2,end-1):return 1,u,l,"三角真实收缩突破"
+    if b.close<l-.1*a and prev.close>=line(l1,l2,end-1):return -1,l,u,"三角真实收缩跌破"
+def pin(b,a,k):
+    body=abs(b.close-b.open); up=b.high-max(b.open,b.close);lo=min(b.open,b.close)-b.low
+    if body<=0 or b.high-b.low<.6*a:return 0
+    if lo>=3*body and lo>=4*up and b.low<=k+.2*a and k<=min(b.open,b.close)+.2*a and b.close>k:return 1
+    if up>=3*body and up>=4*lo and b.high>=k-.2*a and k>=max(b.open,b.close)-.2*a and b.close<k:return -1
+    return 0
+def detect(f,keys,a):
+    """A key-level pin then 1–2 separated retests OR triangle break near key. No lookahead."""
+    if len(f)<6 or not math.isfinite(a) or a<=0:return None
+    b=f.iloc[-1];p=f.iloc[-2]
+    for k,name in sorted(keys,key=lambda z:abs(z[0]-b.close)):
+        for j in range(max(0,len(f)-7),len(f)-2):
+            q=f.iloc[j]
+            if name.startswith("首5") and q.name.time()<tm(9,38):continue
+            d=pin(q,a,k)
+            if not d:continue
+            after=f.iloc[j+1:-1]
+            # Retest must first leave the level, then return; reject a break of original needle.
+            if d==1:
+                if after.low.min()<q.low or b.low<q.low:continue
+                depart=after.high>=k+.35*a
+                touch=(after.low<=k+.20*a)&(after.close>k)
+                stop=q.low
+                confirm=b.close>max(p.high,k) and b.close>b.open
+            else:
+                if after.high.max()>q.high or b.high>q.high:continue
+                depart=after.low<=k-.35*a
+                touch=(after.high>=k-.20*a)&(after.close<k)
+                stop=q.high
+                confirm=b.close<min(p.low,k) and b.close<b.open
+            touches=0; armed=False
+            for dep,t in zip(depart,touch):
+                if t and armed: touches+=1;armed=False
+                elif dep and not t:armed=True
+            if 1<=touches<=2 and confirm:
+                return d,k,stop,f"关键位针形+{touches}次回踩确认",name
+    tri=triangle(f,a)
+    if tri:
+        d,k,stop,label=tri
+        nearby=[(v,n) for v,n in keys if abs(v-k)<=.35*a]
+        if nearby:return d,k,stop,label,min(nearby,key=lambda z:abs(z[0]-k))[1]
+    return None
+def process(s,raw,slow,cutoff):
+    raw=raw[raw.index+pd.Timedelta(minutes=1)<=cutoff]
+    if raw.empty:return
+    three=aggregate(raw,3)
+    today=three[three.index.date==cutoff.date()]
+    if today.empty or today.index[-1]!=cutoff:return
+    if len(today)>=7 and any(today.index[-7:].to_series().diff().dropna()!=pd.Timedelta(minutes=3)):return
+    past=three[three.index<cutoff]
+    if len(past)<30:return
+    a=float(atr(past).iloc[-1]); keys=list(slow)
+    for n in [3,5,15]:
+        f=aggregate(raw,n)
+        # All levels in existence before candidate pattern window, not formed using the signal.
+        f=f[f.index<=cutoff-pd.Timedelta(minutes=21)]
+        keys += [(v,f"{n}m") for v in levels(f)]
+    minute=rth(raw);day=minute[minute.index.date==cutoff.date()]
+    opening=day.between_time("09:30","09:34")
+    if len(opening)==5:keys.extend([(opening.high.max(),"首5分高"),(opening.low.min(),"首5分低")])
+    # Previous day's RTH high/low/close. Premarket from separate included minute bars.
+    old=minute[minute.index.date<cutoff.date()]
+    if not old.empty:
+        prev=old[old.index.date==old.index[-1].date()]
+        keys += [(prev.high.max(),"昨高"),(prev.low.min(),"昨低"),(prev.close.iloc[-1],"昨收")]
+    pm=raw[raw.index.date==cutoff.date()].between_time("04:00","09:29")
+    if len(pm)>=10:keys += [(pm.high.max(),"盘前高"),(pm.low.min(),"盘前低")]
+    return today,a,keys
+def bias(f):
+    if len(f)<4:return 0
+    close=f.close.iloc[-1]; baseline=f.close.iloc[-4]
+    return 1 if close>baseline and close>f.close.iloc[-3:].mean() else -1 if close<baseline and close<f.close.iloc[-3:].mean() else 0
+def event(s,items):
+    if s not in items:return None
+    f,a,keys=items[s]; hit=detect(f,keys,a)
+    if not hit:return
+    d,k,stop,kind,tf=hit;px=float(f.close.iloc[-1])
+    # Require synchronized broad market and semiconductor sector for semiconductor names.
+    refs=[MARKET.get(s,"QQQ")]+(["SOXX"] if s in SEMI and s!="SOXX" else [])
+    if any(x not in items or bias(items[x][0])!=d for x in refs):return
+    relative=None
+    if s not in MARKET and s not in {"SOXX","SMH","SOXL"}:
+        m=items[refs[0]][0]
+        relative=(px/f.open.iloc[0]-m.close.iloc[-1]/m.open.iloc[0])*100
+        if d*relative<0:return
+    risk=d*(px-stop)
+    if not (.08*a<=risk<=3*a):return
+    targs=sorted(set(v for v,n in keys if d*(v-px)>0),reverse=d==-1)
+    # Two actual levels if available; report R benchmarks as such otherwise.
+    t1=targs[0] if targs else px+d*risk
+    if d*(t1-px)<risk:return
+    t2=targs[1] if len(targs)>1 else px+d*max(2*risk,d*(t1-px)+risk)
+    return {"symbol":s,"direction":d,"kind":kind,"level":float(k),"tf":tf,"price":px,"stop":float(stop),"target1":float(t1),"target2":float(t2),"target1_source":"关键位" if targs else "1R基准","target2_source":"关键位" if len(targs)>1 else "R基准","refs":refs,"relative":relative,"time":f.index[-1].isoformat()}
+def render(e,f):
+    import matplotlib;matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Rectangle
+    f=f.tail(35);fig,ax=plt.subplots(figsize=(10,4.5))
+    for i,b in enumerate(f.itertuples()):
+        col="#168f70" if b.close>=b.open else "#d95757"
+        ax.vlines(i,b.low,b.high,color=col);ax.add_patch(Rectangle((i-.3,min(b.open,b.close)),.6,max(abs(b.close-b.open),b.close*.00002),color=col))
+    for k,col,label in [("level","#e39b17","Key"),("price","#2769bb","Entry ref"),("stop","#d75757","Invalidation"),("target1","#229b69","Target 1"),("target2","#438c69","Target 2")]:
+        ax.axhline(e[k],color=col,ls="--",label=f"{label} {e[k]:.2f}")
+    x=list(range(0,len(f),max(1,len(f)//6)));ax.set_xticks(x,[f.index[i].strftime("%H:%M") for i in x]);ax.legend(ncol=2,fontsize=8);ax.grid(alpha=.15)
+    ax.set_title(f"{e['symbol']} | 3-minute closed bars | ET {f.index[-1]:%H:%M}")
+    fig.tight_layout();buf=io.BytesIO();fig.savefig(buf,format="png",dpi=140);plt.close(fig);return buf.getvalue()
+def msg(e):
+    t=datetime.fromisoformat(e["time"]);r=abs(e["price"]-e["stop"])
+    return (f"【3分钟关键位共振｜正股观察】{e['symbol']} {'偏多' if e['direction']==1 else '偏空'}\n"
+      f"美东 {t:%m/%d %H:%M}｜北京 {t.astimezone(BJ):%m/%d %H:%M}\n"
+      f"{e['kind']}｜{e['tf']}关键位 {e['level']:.2f}\n"
+      f"入场参考 {e['price']:.2f}｜结构失效 {e['stop']:.2f}｜风险 {r:.2f}\n"
+      f"目标1 {e['target1']:.2f}（{e['target1_source']}），目标2 {e['target2']:.2f}（{e['target2_source']}）\n"
+      f"同向：{' / '.join(e['refs'])}。日内观察，15:55前复核；持有时长及胜率尚未回测。不是期权成交价或自动下单。")
+def post(message,png=None):
+    import uuid
+    url=os.environ.get("KEYLEVEL_DISCORD_WEBHOOK","").strip()
+    if not url:
+        secret=HERE/".webhook"
+        if secret.exists():url=secret.read_text().strip()
+    if not url.startswith("https://discord.com/api/webhooks/") or "?" in url:raise RuntimeError("Webhook not configured")
+    boundary=uuid.uuid4().hex;payload=json.dumps({"content":message,"allowed_mentions":{"parse":[]}},ensure_ascii=False).encode()
+    if png:
+        data=(f"--{boundary}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n".encode()+payload+
+        f"\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"signal.png\"\r\nContent-Type: image/png\r\n\r\n".encode()+png+f"\r\n--{boundary}--\r\n".encode())
+        typ=f"multipart/form-data; boundary={boundary}"
+    else:data=payload;typ="application/json"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url+"?wait=true",data=data,headers={"Content-Type":typ,"User-Agent":"3m Keylevel Research"},method="POST"),timeout=20) as rr:
+            x=json.load(rr)
+        if not x.get("id") or not x.get("channel_id"):raise RuntimeError("delivery unconfirmed")
+        return x["id"],x["channel_id"]
+    except urllib.error.HTTPError as ex:raise RuntimeError(f"Discord HTTP {ex.code}") from None
+def batch(func,symbols):
+    out={}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        fut={pool.submit(func,s):s for s in symbols}
+        for x in as_completed(fut):
+            try:out[fut[x]]=x.result()
+            except Exception as exc: print("unavailable:",fut[x],type(exc).__name__,flush=True)
+    return out
+def run(args):
+    symbols=tuple(dict.fromkeys(args.symbols.split()+["QQQ","SPY","SOXX","^GSPC"]))
+    current=now();day=current.date()
+    if current.weekday()>=5:return print("non-session")
+    # No alerts absent same-day fresh bars; exchange holidays/early close also fail closed.
+    start=current.replace(hour=9,minute=30,second=0,microsecond=0)
+    end=current.replace(hour=16,minute=0,second=0,microsecond=0)
+    if current>=end or (args.once and current<start):return print("closed")
+    cachefile=HERE/f"levels_{day}.json"
+    if cachefile.exists():cache=json.loads(cachefile.read_text())
+    else:
+        cache=batch(lambda s:static_levels(s,start),symbols)
+        cachefile.write_text(json.dumps(cache))
+    last=None
+    deadline=min(end,now()+timedelta(minutes=args.run_minutes)) if args.run_minutes else end
+    statefile=HERE/f"sent_{day}.json"
+    seen=json.loads(statefile.read_text()) if statefile.exists() else {}
+    while now()<deadline:
+        current=now()
+        elapsed=int((current-start-timedelta(seconds=18)).total_seconds()//180)
+        if elapsed<3 or elapsed==last: 
+            if args.once:return print("no closed signal bar yet")
+            time.sleep(8);continue
+        cutoff=start+timedelta(minutes=3*elapsed)
+        last=elapsed
+        raw=batch(lambda s:fetch(s,"1m","5d",True),symbols)
+        items={}
+        for s,b in raw.items():
+            if s not in cache:continue
+            x=process(s,b,cache[s],cutoff)
+            if x is not None:items[s]=x
+        print(f"{cutoff:%H:%M} ET closed 3m: {len(items)}/{len(symbols)} fresh",flush=True)
+        for s in symbols:
+            e=event(s,items)
+            if not e or (now()-cutoff).total_seconds()>MAX_AGE:continue
+            key=f"{s}:{e['direction']}";prev=seen.get(key)
+            if prev and (cutoff-datetime.fromisoformat(prev)).total_seconds()<1200:continue
+            print(json.dumps(e,ensure_ascii=False),flush=True)
+            if args.live:
+                # Record before send to avoid duplicate if network delivery is ambiguous.
+                seen[key]=cutoff.isoformat();statefile.write_text(json.dumps(seen))
+                print("posted",post(msg(e),render(e,items[s][0])),flush=True)
+        if args.once:return
+        time.sleep(8)
+def main():
+    p=argparse.ArgumentParser();p.add_argument("--symbols",default=DEFAULT);p.add_argument("--live",action="store_true");p.add_argument("--once",action="store_true");p.add_argument("--run-minutes",type=int,default=0);p.add_argument("--test-notification",action="store_true");p.add_argument("--check-data",action="store_true");a=p.parse_args()
+    if a.test_notification:print(post("【监控测试｜非交易信号】3分钟关键位回踩/收缩共振雷达已连通；只发已确认信号，不自动下单。"));return
+    if a.check_data:
+        for s in ["QQQ","SOXX","MU"]:
+            f=fetch(s,"1m","5d",True);print(s,len(f),f.index[-1],len(static_levels(s,now())))
+        return
+    run(a)
+if __name__=="__main__":main()
