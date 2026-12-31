@@ -21,11 +21,10 @@ jobs:
           path: seen.json
           key: us-papers-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: us-papers-v1-
-      - name: Review public metadata and notify
+      - name: Collect public candidates for independent testing
         shell: python
         env:
           TOKEN: ${{ github.token }}
-          HOOK: ${{ secrets.DISCORD_WEBHOOK || secrets.DOJI_DISCORD_WEBHOOK || secrets.AFTERNOON_RADAR_WEBHOOK }}
         run: |
           import os,json,re,time,base64,datetime as dt
           from pathlib import Path
@@ -119,40 +118,12 @@ jobs:
                   if e.code!=404:errors+=1
               except (OSError,ValueError,KeyError):errors+=1
           top=sorted(hits,reverse=True)[:5]
-          msg='**美股策略研究｜按复核优先级排序** · 扫描 '+str(min(len(pool),65))+' 个\n作者回测，未复跑。PF＝总盈利÷总亏损绝对值。优先线：胜率≥70%、≥100笔、PF≥1.2。'
+          msg='**美股策略研究｜按复核优先级排序** · 扫描 '+str(min(len(pool),65))+' 个\n内部待复核，不向Discord发送。作者回测未独立复跑。PF＝总盈利÷总亏损绝对值。优先线：胜率≥70%、≥100笔、PF≥1.2。'
           for _,label,n,i in top:
               msg+='\n\n'+label+'\n<https://github.com/'+n+'>'
           if not top:msg+='\n本次未发现符合条件的新项目。'
           if errors:msg+='\n部分查询未完成。'
-          if os.environ['GITHUB_EVENT_NAME']=='push' and os.environ.get('GITHUB_RUN_ATTEMPT')=='1' and json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())['head_commit']['message']=='Add Chinese research ratings and send first batch recap':
-              top=[]
-              msg="""**首批5项补评｜首看波动过滤，没有已核实的70%日内策略**
-          作者历史模拟，未独立复跑。PF＝总盈利÷总亏损绝对值。
-          
-          **1 首选研究｜开盘突破＋分时波动过滤＋VWAP**
-          MNQ 322笔，胜率59.63%，PF 1.45
-          SPY 213笔，胜率57.75%，PF 1.14
-          去掉最佳5笔后SPY转亏。优先研究MNQ的波动过滤，不能当QQQ期权胜率。
-          <https://github.com/Tok6Flow0/orb-noise-bands>
-          
-          **2 备选｜按开盘30分钟振幅划分行情**
-          MNQ模拟 2812笔，胜率42%，PF 1.26。2012–2020合计亏损，表现集中在后期。
-          <https://github.com/KennedyOdhiambo/opening-range>
-          
-          **3 跳过｜3分钟EMA9穿越VWAP**
-          样本外A版：QQQ 2232笔、胜率33.8%、PF 0.92；SPY 2248笔、胜率33.1%、PF 0.91。计成本后都亏损。
-          <https://github.com/rishi-shimpi/VWAP-EMA9/blob/main/results/m5_out_of_sample.md>
-          
-          **4–5 不适用｜Markowitz组合、ETF滚动定投**
-          没有可比的日内逐笔胜率，后续优先过滤这类项目。"""
-          msg=msg.replace('\n          ','\n')
           print(msg)
           with open(os.environ['GITHUB_STEP_SUMMARY'],'w') as f:f.write(msg.replace('\n','  \n'))
-          if top or os.environ['GITHUB_EVENT_NAME']!='schedule' or errors:
-              hook=os.environ['HOOK']
-              if not hook:raise SystemExit('Missing Discord webhook')
-              try:
-                  req=Request(hook,data=json.dumps(dict(content=msg,allowed_mentions=dict(parse=[]))).encode(),headers={'Content-Type':'application/json','User-Agent':'DiscordBot (https://github.com, 1.0)'})
-                  with urlopen(req,timeout=20) as r:print('Discord HTTP',r.status)
-              except Exception as e:raise SystemExit('Discord delivery failed: '+str(getattr(e,'code','network')))
+          # Candidate discovery only. Unverified results must never notify Discord.
           state.write_text(json.dumps(sorted(seen|{x[3] for x in top})))
