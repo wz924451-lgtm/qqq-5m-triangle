@@ -35,6 +35,38 @@ class Tests(unittest.TestCase):
   self.assertIn('非入场确认',msg(e));self.assertGreater(len(render(e,f)),1000)
   self.assertIsNone(event('MU',{'MU':(f,1.,[(100.2,'盘前低')])}))
   self.assertIsNone(pin_preview('MU',{'MU':(f,1.,[(100.2,'首5分低')])}))
+ def bars(self, rows):
+  ix=pd.date_range('2026-12-31 10:00',periods=len(rows),freq='3min',tz=ET)
+  return pd.DataFrame([(*r,1) for r in rows],columns=['open','high','low','close','volume'],index=ix)
+ def test_pin_plus_two(self):
+  f=self.bars([(101.2,101.5,100.6,100.7),(100.5,100.6,99.5,100.6),(100.6,101.1,100.55,100.95),(100.95,101.5,100.9,101.4)])
+  keys=[(100.2,'30m')]
+  self.assertIsNone(detect(f.iloc[:-1],keys,1.))
+  h=detect(f,keys,1.)
+  self.assertEqual((h[0],h[2],h[3]),(1,99.5,'尖针+第二根方向确认'))
+  f.iloc[-1,f.columns.get_loc('open')]=101.39
+  self.assertIsNone(detect(f,keys,1.)) # tiny-body confirmation is not follow-through
+ def test_pin_failure(self):
+  f=self.bars([(101.2,101.5,100.6,100.7),(100.5,100.6,99.5,100.6),(100.6,100.7,99.0,99.2)])
+  h=detect(f,[(100.2,'30m')],1.)
+  self.assertEqual((h[0],h[2],h[3]),(-1,100.7,'针形失效后反向跟随'))
+  f.iloc[-1,f.columns.get_loc('close')]=99.6
+  self.assertIsNone(detect(f,[(100.2,'30m')],1.)) # wick only, no closing invalidation
+ def test_overlapping_pin_not_alerted(self):
+  f=self.bars([(100.6,101.,99.3,100.7),(100.5,100.6,99.5,100.6)])
+  self.assertIsNone(pin_preview('MU',{'MU':(f,1.,[(100.2,'30m')])}))
+ def test_triangle_follow_and_retest(self):
+  from radar import classic_triangle
+  from unittest.mock import patch
+  f=self.bars([(100,101,99,100)]*12+[(100.0,101.6,100.,101.5),(101.5,102.2,101.3,102.)])
+  def breakout(x,a):return (1,101.,99.,'triangle') if len(x)==13 else None
+  with patch('radar.triangle',side_effect=breakout):
+   self.assertIsNone(classic_triangle(f.iloc[:-1],[(101.,'30m')],1.))
+   self.assertEqual(classic_triangle(f,[(101.,'30m')],1.)[3],'三角突破后第二根跟随')
+   f.iloc[-1,f.columns.get_loc('low')]=100.95
+   self.assertEqual(classic_triangle(f,[(101.,'30m')],1.)[3],'三角突破后回踩确认')
+   f.iloc[-1,f.columns.get_loc('close')]=100.6
+   self.assertIsNone(classic_triangle(f,[(101.,'30m')],1.))
  def test_selected_gate(self):
   ix=pd.date_range('2026-12-31 10:00',periods=4,freq='3min',tz=ET)
   f=pd.DataFrame(dict(close=[100,101,102,103]),index=ix)

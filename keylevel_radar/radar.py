@@ -93,42 +93,75 @@ def pin(b,a,k):
     if lo>=3*body and lo>=4*up and b.low<=k+.2*a and k<=min(b.open,b.close)+.2*a and b.close>k:return 1
     if up>=3*body and up>=4*lo and b.high>=k-.2*a and k>=max(b.open,b.close)-.2*a and b.close<k:return -1
     return 0
+def isolated(f,j,d,a):
+    """A sharp local extreme, not a needle within overlapping price bars."""
+    if j==0:return True  # opening-bar preview; no same-session prior bars
+    q=f.iloc[j]; prior=f.iloc[max(0,j-3):j]
+    return (q.low<prior.low.min()-.10*a if d==1 else q.high>prior.high.max()+.10*a)
+def impulse(b,d):
+    width=b.high-b.low
+    return width>0 and d*(b.close-b.open)>=.35*width
+def classic_triangle(f,keys,a):
+    """Wait for either a held retest or the second directional candle."""
+    b=f.iloc[-1]
+    for j in range(len(f)-2,max(10,len(f)-6),-1):
+        hit=triangle(f.iloc[:j+1],a)
+        if not hit:continue
+        d,k,_,_=hit
+        nearby=[(v,n) for v,n in keys if abs(v-k)<=.35*a]
+        if not nearby:continue
+        br=f.iloc[j];after=f.iloc[j+1:]
+        if any(d*(x-k)<-.20*a for x in after.close):continue
+        tip=after.low.min() if d==1 else after.high.max()
+        if not impulse(b,d) or d*(b.close-k)<.10*a:continue
+        prev=f.iloc[-2]
+        touched=abs(tip-k)<=.25*a and d*(tip-k)>=-.20*a
+        if touched and d*(b.close-(prev.high if d==1 else prev.low))>0:
+            return d,k,tip,"三角突破后回踩确认",min(nearby,key=lambda z:abs(z[0]-k))[1]
+        if len(after)==1 and impulse(br,d) and d*(b.close-br.close)>0 and d*(tip-k)>=0:
+            return d,k,tip,"三角突破后第二根跟随",min(nearby,key=lambda z:abs(z[0]-k))[1]
+    return None
 def detect(f,keys,a):
-    """A key-level pin then 1–2 separated retests OR triangle break near key. No lookahead."""
-    if len(f)<4 or not math.isfinite(a) or a<=0:return None
+    """Only completed 3m key-level needle confirmation/failure or triangle follow-through."""
+    if len(f)<3 or not math.isfinite(a) or a<=0:return None
     b=f.iloc[-1];p=f.iloc[-2]
     for k,name in sorted(keys,key=lambda z:abs(z[0]-b.close)):
-        for j in range(max(0,len(f)-7),len(f)-2):
+        for j in range(max(0,len(f)-7),len(f)-1):
             q=f.iloc[j]
             if name.startswith("首5") and q.name.time()<tm(9,38):continue
             d=pin(q,a,k)
-            if not d:continue
+            if not d or not isolated(f,j,d,a):continue
+            tip=q.low if d==1 else q.high
+            age=len(f)-1-j
+            # An immediate close through the needle tip reverses the setup.
+            if age==1 and impulse(b,-d) and d*(b.close-tip)<-.05*a:
+                stop=b.high if d==1 else b.low
+                return -d,k,stop,"针形失效后反向跟随",name
+            if age<2:continue
             after=f.iloc[j+1:-1]
-            # Retest must first leave the level, then return; reject a break of original needle.
             if d==1:
-                if after.low.min()<q.low or b.low<q.low:continue
+                if after.low.min()<tip or b.low<tip:continue
                 depart=after.high>=k+.35*a
-                touch=(after.low<=k+.20*a)&(after.close>k)
-                stop=q.low
-                confirm=b.close>max(p.high,k) and b.close>b.open
+                touch=(after.low<=k+.20*a)&(after.close>k)&(after.low>tip)
+                confirm=b.close>max(p.high,k) and impulse(b,d)
+                next_ok=impulse(p,d) and p.close>q.close
+                follow=b.close>max(q.high,p.high)
             else:
-                if after.high.max()>q.high or b.high>q.high:continue
+                if after.high.max()>tip or b.high>tip:continue
                 depart=after.low<=k-.35*a
-                touch=(after.high>=k-.20*a)&(after.close<k)
-                stop=q.high
-                confirm=b.close<min(p.low,k) and b.close<b.open
-            touches=0; armed=False
+                touch=(after.high>=k-.20*a)&(after.close<k)&(after.high<tip)
+                confirm=b.close<min(p.low,k) and impulse(b,d)
+                next_ok=impulse(p,d) and p.close<q.close
+                follow=b.close<min(q.low,p.low)
+            if age==2 and next_ok and confirm and follow:
+                return d,k,tip,"尖针+第二根方向确认",name
+            touches=0;armed=False
             for dep,t in zip(depart,touch):
-                if t and armed: touches+=1;armed=False
+                if t and armed:touches+=1;armed=False
                 elif dep and not t:armed=True
             if 1<=touches<=2 and confirm:
-                return d,k,stop,f"关键位针形+{touches}次回踩确认",name
-    tri=triangle(f,a)
-    if tri:
-        d,k,stop,label=tri
-        nearby=[(v,n) for v,n in keys if abs(v-k)<=.35*a]
-        if nearby:return d,k,stop,label,min(nearby,key=lambda z:abs(z[0]-k))[1]
-    return None
+                return d,k,tip,f"关键位针形+{touches}次回踩确认",name
+    return classic_triangle(f,keys,a)
 def process(s,raw,slow,cutoff):
     raw=raw[raw.index+pd.Timedelta(minutes=1)<=cutoff]
     if raw.empty:return
@@ -169,7 +202,7 @@ def pin_preview(s,items):
     for k,name in sorted(keys,key=lambda z:abs(z[0]-b.close)):
         if name.startswith("首5") and b.name.time()<tm(9,38):continue
         d=pin(b,a,k)
-        if not d:continue
+        if not d or not isolated(f,len(f)-1,d,a):continue
         stop=float(b.low if d==1 else b.high)
         if not (0<d*(b.close-stop)<=3*a):continue
         same=[x for x in refs if x in items and bias(items[x][0])==d]
@@ -233,7 +266,7 @@ def msg(e):
           f"美东 {t:%m/%d %H:%M}｜北京 {t.astimezone(BJ):%m/%d %H:%M}\n"
           f"{e['tf']}关键位 {e['level']:.2f}｜针形收线 {e['price']:.2f}｜针尖失效位 {e['stop']:.2f}\n"
           f"同向：{' / '.join(e['same']) or '暂无'}；反向：{' / '.join(e['opposite']) or '暂无'}。\n"
-          "首次针形预警，非入场确认；等待回踩不破或后续结构确认。未回测胜率。")
+          "首次针形预警，非入场确认；等待第二根方向确认或明显回踩，破针尖即失效。未回测胜率。")
     return (f"【{'精选｜' if e.get('tier')=='selected' else ''}3分钟关键位共振｜正股观察】{e['symbol']} {'偏多' if e['direction']==1 else '偏空'}\n"
       f"美东 {t:%m/%d %H:%M}｜北京 {t.astimezone(BJ):%m/%d %H:%M}\n"
       f"{e['kind']}｜{e['tf']}关键位 {e['level']:.2f}\n"
