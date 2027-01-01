@@ -49,7 +49,7 @@ class Tests(unittest.TestCase):
    self.assertEqual([x['stage'] for x in prioritized_events('MU',items,{'MU'})],['pin','confirmed'])
    self.assertEqual(prioritized_events('AMD',items,{'MU'})[0]['tier'],'selected')
    self.assertEqual(prioritized_events('AMD',{}, {'MU'}),[])
- def retry_scenario(self,ready_after):
+ def retry_scenario(self,ready_after,delayed="QQQ",split_stages=False):
   cutoff=datetime(2026,12,31,9,33,tzinfo=ET)
   clock=[cutoff+timedelta(seconds=18)]
   ix=pd.date_range('2026-12-30 09:30',periods=120,freq='min',tz=ET).append(pd.date_range('2026-12-31 09:30',periods=3,freq='min',tz=ET))
@@ -59,23 +59,31 @@ class Tests(unittest.TestCase):
    def submit(self,func,s,*args):
     age=(clock[0]-cutoff).total_seconds();calls.append((s,age))
     if s=='AMD':return secondary  # Slow background requests never gate the core.
-    f=Future();f.set_result(bars if s=='SPY' or age>=ready_after else bars.iloc[:-1]);return f
+    f=Future();f.set_result(bars if s!=delayed or age>=ready_after else bars.iloc[:-1]);return f
   def advance(t):clock[0]+=timedelta(seconds=t)
   def candidates(s,items,focus):
-   if s=='QQQ' and 'QQQ' in items and 'SPY' in items:return [dict(direction=1,stage='pin')]
-   return []
+   if s!='QQQ' or s not in items:return []
+   if split_stages:
+    events=[dict(direction=1,stage='pin')]
+    if 'SPY' in items:events.append(dict(direction=1,stage='confirmed'))
+    return events
+   return [dict(direction=1,stage='pin')] if 'SPY' in items else []
   capture=io.StringIO()
   with patch('radar.now',side_effect=lambda:clock[0]),patch('radar.time.sleep',side_effect=advance),patch('radar.prioritized_events',side_effect=candidates),redirect_stdout(capture):
-   items=scan_closed_bar(['QQQ','SPY','AMD'],{'QQQ','SPY'},{s:[] for s in ('QQQ','SPY','AMD')},cutoff,Pool(),Pool(),lambda s,e,f:emitted.append((s,(clock[0]-cutoff).total_seconds())))
+   items=scan_closed_bar(['QQQ','SPY','AMD'],{'QQQ','SPY'},{s:[] for s in ('QQQ','SPY','AMD')},cutoff,Pool(),Pool(),lambda s,e,f:emitted.append((s,e['stage'],(clock[0]-cutoff).total_seconds())))
   self.assertTrue(secondary.cancelled())
   return calls,emitted,items,capture.getvalue()
  def test_late_core_bar_retried_once(self):
   calls,emitted,items,log=self.retry_scenario(42)
-  self.assertEqual(emitted,[('QQQ',42)])
+  self.assertEqual(emitted,[('QQQ','pin',42)])
   self.assertEqual([age for s,age in calls if s=='QQQ'],[18,26,34,42])
   self.assertIn('first complete QQQ +42.0s',log)
   self.assertIn('first complete SPY +18.0s',log)
   self.assertIn('QQQ',items)
+ def test_late_context_distinct_stages_no_duplicate(self):
+  calls,emitted,items,log=self.retry_scenario(42,delayed='SPY',split_stages=True)
+  self.assertEqual(emitted,[('QQQ','pin',18),('QQQ','confirmed',42)])
+  self.assertEqual([age for s,age in calls if s=='QQQ'],[18])
  def test_expired_core_bar_no_alert(self):
   calls,emitted,items,log=self.retry_scenario(111)
   self.assertEqual(emitted,[])
