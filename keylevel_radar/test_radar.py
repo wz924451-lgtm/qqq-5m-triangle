@@ -1,7 +1,11 @@
 import unittest
-from datetime import datetime
+from datetime import datetime,timedelta
+from concurrent.futures import Future
+from unittest.mock import patch
+import io
+from contextlib import redirect_stdout
 import pandas as pd
-from radar import ET,aggregate,pin,detect,event,pin_preview,msg,render,selected_event,prioritized_events
+from radar import scan_closed_bar,ET,aggregate,pin,detect,event,pin_preview,msg,render,selected_event,prioritized_events
 from sr_engine import levels_for
 class Tests(unittest.TestCase):
  def test_sr(self):
@@ -45,4 +49,37 @@ class Tests(unittest.TestCase):
    self.assertEqual([x['stage'] for x in prioritized_events('MU',items,{'MU'})],['pin','confirmed'])
    self.assertEqual(prioritized_events('AMD',items,{'MU'})[0]['tier'],'selected')
    self.assertEqual(prioritized_events('AMD',{}, {'MU'}),[])
+ def retry_scenario(self,ready_after):
+  cutoff=datetime(2026,12,31,9,33,tzinfo=ET)
+  clock=[cutoff+timedelta(seconds=18)]
+  ix=pd.date_range('2026-12-30 09:30',periods=120,freq='min',tz=ET).append(pd.date_range('2026-12-31 09:30',periods=3,freq='min',tz=ET))
+  bars=pd.DataFrame(dict(open=100.,high=101.,low=99.,close=100.,volume=1),index=ix)
+  calls=[];emitted=[];secondary=Future()
+  class Pool:
+   def submit(self,func,s,*args):
+    age=(clock[0]-cutoff).total_seconds();calls.append((s,age))
+    if s=='AMD':return secondary  # Slow background requests never gate the core.
+    f=Future();f.set_result(bars if s=='SPY' or age>=ready_after else bars.iloc[:-1]);return f
+  def advance(t):clock[0]+=timedelta(seconds=t)
+  def candidates(s,items,focus):
+   if s=='QQQ' and 'QQQ' in items and 'SPY' in items:return [dict(direction=1,stage='pin')]
+   return []
+  capture=io.StringIO()
+  with patch('radar.now',side_effect=lambda:clock[0]),patch('radar.time.sleep',side_effect=advance),patch('radar.prioritized_events',side_effect=candidates),redirect_stdout(capture):
+   items=scan_closed_bar(['QQQ','SPY','AMD'],{'QQQ','SPY'},{s:[] for s in ('QQQ','SPY','AMD')},cutoff,Pool(),Pool(),lambda s,e,f:emitted.append((s,(clock[0]-cutoff).total_seconds())))
+  self.assertTrue(secondary.cancelled())
+  return calls,emitted,items,capture.getvalue()
+ def test_late_core_bar_retried_once(self):
+  calls,emitted,items,log=self.retry_scenario(42)
+  self.assertEqual(emitted,[('QQQ',42)])
+  self.assertEqual([age for s,age in calls if s=='QQQ'],[18,26,34,42])
+  self.assertIn('first complete QQQ +42.0s',log)
+  self.assertIn('first complete SPY +18.0s',log)
+  self.assertIn('QQQ',items)
+ def test_expired_core_bar_no_alert(self):
+  calls,emitted,items,log=self.retry_scenario(111)
+  self.assertEqual(emitted,[])
+  self.assertNotIn('QQQ',items)
+  self.assertTrue(all(age<=110 for s,age in calls))
+  self.assertIn('missing priority: QQQ',log)
 if __name__=='__main__':unittest.main()
