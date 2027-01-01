@@ -272,7 +272,7 @@ def msg(e):
       f"{e['kind']}｜{e['tf']}关键位 {e['level']:.2f}\n"
       f"入场参考 {e['price']:.2f}｜结构失效 {e['stop']:.2f}｜风险 {r:.2f}\n"
       f"目标1 {e['target1']:.2f}（{e['target1_source']}），目标2 {e['target2']:.2f}（{e['target2_source']}）\n"
-      f"同向：{' / '.join(e['refs'])}。日内观察，15:55前复核；持有时长及胜率尚未回测。不是期权成交价或自动下单。")
+      f"同向：{' / '.join(e['refs'])}。上午观察，持有时长及胜率尚未验证。不是期权成交价或自动下单。")
 def post(message,png=None):
     import uuid
     url=os.environ.get("KEYLEVEL_DISCORD_WEBHOOK","").strip()
@@ -360,6 +360,23 @@ def scan_closed_bar(symbols,focus,cache,cutoff,primary_pool,secondary_pool,emit)
     print(f"{cutoff:%H:%M} ET closed 3m: {len(items)}/{len(symbols)} fresh; missing priority: {', '.join(missing) or 'none'}",flush=True)
     return items
 
+def morning_alert_allowed(e,cutoff,attempts):
+    """One normal confirmed observation; at most one independent exceptional second.
+    Attempts count even on ambiguous Discord delivery, so no accidental over-notification.
+    """
+    if not tm(9,30)<=cutoff.astimezone(ET).time()<tm(12,0):return False
+    if e.get("stage")!="confirmed" or len(attempts)>=2:return False
+    if not attempts:return True
+    prev=attempts[-1]
+    if (cutoff-datetime.fromisoformat(prev["time"])).total_seconds()<1200:return False
+    indices={"^GSPC","QQQ","SPY","IWM"}
+    # A second coincident index signal isn't a separate opportunity.
+    same_group=e["symbol"]==prev["symbol"] or {e["symbol"],prev["symbol"]}<=indices
+    if same_group and e["direction"]==prev["direction"]:return False
+    risk=e["direction"]*(e["price"]-e["stop"])
+    if risk<=0 or e.get("target1_source")!="关键位":return False
+    return e["direction"]*(e["target1"]-e["price"])>=2*risk
+
 def run(args):
     focus=set(args.focus.split())
     symbols=tuple(dict.fromkeys(args.focus.split()+args.symbols.split()+["QQQ","SPY","SOXX","^GSPC"]))
@@ -367,7 +384,7 @@ def run(args):
     if current.weekday()>=5:return print("non-session")
     # No alerts absent same-day fresh bars; exchange holidays/early close also fail closed.
     start=current.replace(hour=9,minute=30,second=0,microsecond=0)
-    end=current.replace(hour=16,minute=0,second=0,microsecond=0)
+    end=current.replace(hour=12,minute=0,second=0,microsecond=0)
     if current>=end or (args.once and current<start):return print("closed")
     cachefile=HERE/f"levels_{day}.json"
     if cachefile.exists():cache=json.loads(cachefile.read_text())
@@ -378,7 +395,12 @@ def run(args):
     deadline=min(end,now()+timedelta(minutes=args.run_minutes)) if args.run_minutes else end
     statefile=HERE/f"sent_{day}.json"
     seen=json.loads(statefile.read_text()) if statefile.exists() else {}
+    attempts=seen.setdefault("_morning_alert_attempts",[])
+    def persist():
+        tmp=statefile.with_suffix(".tmp");tmp.write_text(json.dumps(seen));tmp.replace(statefile)
     def emit(s,e,f):
+        if not morning_alert_allowed(e,cutoff,attempts):
+            print("quiet candidate:",s,e.get("stage"),e.get("kind"),flush=True);return
         key=f"{s}:{e['direction']}:{e['stage']}";prev=seen.get(key)
         if prev and (cutoff-datetime.fromisoformat(prev)).total_seconds()<1200:return
         if (now()-cutoff).total_seconds()>MAX_AGE:return
@@ -387,16 +409,19 @@ def run(args):
             try:
                 png=render(e,f)
                 if (now()-cutoff).total_seconds()>MAX_AGE:return
-                receipt=post(msg(e),png)
+                # Reserve a slot before external delivery; timeout cannot spend a third slot.
+                attempts.append({"time":cutoff.isoformat(),"symbol":s,"direction":e["direction"]})
+                persist()
+                receipt=post(msg(e)+f"\n本日确认机会 {len(attempts)}/2；上午策略，12:00 ET 停止新信号。",png)
             except Exception as exc:
                 # A timeout may have delivered; do not blindly resend the same bar.
                 print("delivery unconfirmed:",s,type(exc).__name__,flush=True);return
-            # Separate cooldowns, written only upon confirmed Discord receipt.
             seen[key]=cutoff.isoformat()
-            tmp=statefile.with_suffix(".tmp");tmp.write_text(json.dumps(seen));tmp.replace(statefile)
+            persist()
             print("posted",receipt,flush=True)
     with ThreadPoolExecutor(max_workers=8) as primary_pool, ThreadPoolExecutor(max_workers=8) as secondary_pool:
         while now()<deadline:
+            if args.live and len(attempts)>=2:return print("morning alert cap reached")
             current=now()
             elapsed=int((current-start-timedelta(seconds=18)).total_seconds()//180)
             if elapsed<1 or elapsed==last:
