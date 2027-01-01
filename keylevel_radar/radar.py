@@ -267,6 +267,66 @@ def batch(func,symbols):
             try:out[fut[x]]=x.result()
             except Exception as exc: print("unavailable:",fut[x],type(exc).__name__,flush=True)
     return out
+def scan_closed_bar(symbols,focus,cache,cutoff,primary_pool,secondary_pool,emit):
+    """Collect closed bars independently, retry missing priority data within MAX_AGE.
+
+    emit is called at most once per symbol/direction/stage for this cutoff.
+    All comparisons use the same closed cutoff, never subsequent minute bars.
+    """
+    priority=set(focus or symbols)|{"QQQ","SPY","SOXX","^GSPC"}
+    eligible=sorted((s for s in symbols if s in cache),key=lambda s:s not in priority)
+    items={};pending={};retry_at={};attempted=set()
+    expiry=cutoff+timedelta(seconds=MAX_AGE)
+    def submit(s):
+        pool=primary_pool if s in priority else secondary_pool
+        pending[s]=pool.submit(fetch,s,"1m","5d",True)
+    if now()>expiry:return items
+    for s in eligible:submit(s)
+    try:
+        while now()<=expiry:
+            # Collect priority results, evaluate them, then work on secondary data.
+            # A completed secondary request must not postpone a core alert.
+            for group in (priority,set(eligible)-priority):
+                changed=False
+                for s in eligible:
+                    if s not in group:continue
+                    f=pending.get(s)
+                    if f is None or not f.done():continue
+                    del pending[s]
+                    try:x=process(s,f.result(),cache[s],cutoff)
+                    except Exception as exc:
+                        print("unavailable:",s,type(exc).__name__,flush=True);x=None
+                    if now()>expiry:break
+                    if x is not None:
+                        items[s]=x;changed=True
+                        if s in priority:
+                            print(f"{cutoff:%H:%M} ET first complete {s} +{(now()-cutoff).total_seconds():.1f}s at {now().isoformat()}",flush=True)
+                    elif s in priority:
+                        retry_at[s]=now()+timedelta(seconds=8)
+                if changed and now()<=expiry:
+                    for s in eligible:
+                        if now()>expiry:break
+                        for e in prioritized_events(s,items,focus):
+                            if not e or now()>expiry:continue
+                            key=(s,e["direction"],e["stage"])
+                            if key in attempted:continue
+                            attempted.add(key)
+                            emit(s,e,items[s][0])
+            submitted=False
+            for s,t in list(retry_at.items()):
+                if now()>=t and now()<=expiry:
+                    del retry_at[s];submit(s);submitted=True
+            if submitted:continue
+            if not pending and not retry_at:break
+            remaining=(expiry-now()).total_seconds()
+            if remaining<=0:break
+            time.sleep(min(2,remaining))
+    finally:
+        for f in pending.values():f.cancel()
+    missing=sorted(priority.intersection(symbols)-items.keys())
+    print(f"{cutoff:%H:%M} ET closed 3m: {len(items)}/{len(symbols)} fresh; missing priority: {', '.join(missing) or 'none'}",flush=True)
+    return items
+
 def run(args):
     focus=set(args.focus.split())
     symbols=tuple(dict.fromkeys(args.focus.split()+args.symbols.split()+["QQQ","SPY","SOXX","^GSPC"]))
@@ -285,33 +345,35 @@ def run(args):
     deadline=min(end,now()+timedelta(minutes=args.run_minutes)) if args.run_minutes else end
     statefile=HERE/f"sent_{day}.json"
     seen=json.loads(statefile.read_text()) if statefile.exists() else {}
-    while now()<deadline:
-        current=now()
-        elapsed=int((current-start-timedelta(seconds=18)).total_seconds()//180)
-        if elapsed<1 or elapsed==last: 
-            if args.once:return print("no closed signal bar yet")
-            time.sleep(8);continue
-        cutoff=start+timedelta(minutes=3*elapsed)
-        last=elapsed
-        raw=batch(lambda s:fetch(s,"1m","5d",True),symbols)
-        items={}
-        for s,b in raw.items():
-            if s not in cache:continue
-            x=process(s,b,cache[s],cutoff)
-            if x is not None:items[s]=x
-        print(f"{cutoff:%H:%M} ET closed 3m: {len(items)}/{len(symbols)} fresh",flush=True)
-        for s in symbols:
-            for e in prioritized_events(s,items,focus):
-                if not e or (now()-cutoff).total_seconds()>MAX_AGE:continue
-                key=f"{s}:{e['direction']}:{e['stage']}";prev=seen.get(key)
-                if prev and (cutoff-datetime.fromisoformat(prev)).total_seconds()<1200:continue
-                print(json.dumps(e,ensure_ascii=False),flush=True)
-                if args.live:
-                    # Separate cooldowns: initial warning never suppresses confirmation.
-                    seen[key]=cutoff.isoformat();statefile.write_text(json.dumps(seen))
-                    print("posted",post(msg(e),render(e,items[s][0])),flush=True)
-        if args.once:return
-        time.sleep(8)
+    def emit(s,e,f):
+        key=f"{s}:{e['direction']}:{e['stage']}";prev=seen.get(key)
+        if prev and (cutoff-datetime.fromisoformat(prev)).total_seconds()<1200:return
+        if (now()-cutoff).total_seconds()>MAX_AGE:return
+        print(json.dumps(e,ensure_ascii=False),flush=True)
+        if args.live:
+            try:
+                png=render(e,f)
+                if (now()-cutoff).total_seconds()>MAX_AGE:return
+                receipt=post(msg(e),png)
+            except Exception as exc:
+                # A timeout may have delivered; do not blindly resend the same bar.
+                print("delivery unconfirmed:",s,type(exc).__name__,flush=True);return
+            # Separate cooldowns, written only upon confirmed Discord receipt.
+            seen[key]=cutoff.isoformat()
+            tmp=statefile.with_suffix(".tmp");tmp.write_text(json.dumps(seen));tmp.replace(statefile)
+            print("posted",receipt,flush=True)
+    with ThreadPoolExecutor(max_workers=8) as primary_pool, ThreadPoolExecutor(max_workers=8) as secondary_pool:
+        while now()<deadline:
+            current=now()
+            elapsed=int((current-start-timedelta(seconds=18)).total_seconds()//180)
+            if elapsed<1 or elapsed==last:
+                if args.once:return print("no closed signal bar yet")
+                time.sleep(8);continue
+            cutoff=start+timedelta(minutes=3*elapsed)
+            last=elapsed
+            scan_closed_bar(symbols,focus,cache,cutoff,primary_pool,secondary_pool,emit)
+            if args.once:return
+            time.sleep(8)
 def main():
     p=argparse.ArgumentParser();p.add_argument("--symbols",default=DEFAULT);p.add_argument("--focus",default="",help="Space-separated priority symbols; others require strict confirmed setup");p.add_argument("--live",action="store_true");p.add_argument("--once",action="store_true");p.add_argument("--run-minutes",type=int,default=0);p.add_argument("--test-notification",action="store_true");p.add_argument("--check-data",action="store_true");a=p.parse_args()
     if a.test_notification:print(post("【监控测试｜非交易信号】3分钟关键位回踩/收缩共振雷达已连通；只发已确认信号，不自动下单。"));return
