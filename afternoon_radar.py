@@ -22,8 +22,8 @@ from statistics import mean
 NY, BJ = ZoneInfo("America/New_York"), ZoneInfo("Asia/Shanghai")
 STEP = timedelta(minutes=3)
 SYMBOLS = ("QQQ","SPY","IWM","MU","SPCX","AMD","SOXX","NVDA","TSLA","META","MSFT","AVGO",
-           "AAPL","AMZN","GOOGL","ORCL","LITE","COHR","MRVL","INTC","CRDO","LRCX","AMAT","KLAC",
-           "NBIS","CRWV","PLTR","MSTR","SMH","SOXL")
+           "AAPL","AMZN","GOOGL","ORCL","LITE","COHR","MRVL","INTC","RKLB","LRCX","MRNA","SNDK",
+           "NBIS","CRWV","ANT","MSTR","SMH","SOXL")
 assert len(SYMBOLS) == len(set(SYMBOLS)) == 30 and "SPX" not in SYMBOLS
 MAX_SIGNAL_AGE = 115  # seconds after real 3m bar close
 SETTLE_SECONDS = 18
