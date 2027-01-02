@@ -1,7 +1,7 @@
 # 午后动态双波段三角 Pinbar 雷达 — 30 标的 / 3m
 独立工作流，不修改其他扫描器。移植用户提供的 Pine v6 后台 f_scan()，只读 Alpaca 行情和推送 Discord，不触发下单。
  
-**监控池（30）**：QQQ SPY IWM MU SPCX AMD SOXX NVDA TSLA META MSFT AVGO AAPL AMZN GOOGL ORCL LITE COHR MRVL INTC CRDO LRCX AMAT KLAC NBIS CRWV PLTR MSTR SMH SOXL。保留原12只；新增18只动量观察标的（主观名单，非实时动量排行榜）。不含 SPX。若某代码没有 Alpaca 行情（尤其 SPCX），扫描日志显示未更新，不假造数据；届时可替换。
+**监控池（30）**：QQQ SPY IWM MU SPCX AMD SOXX NVDA TSLA META MSFT AVGO AAPL AMZN GOOGL ORCL LITE COHR MRVL INTC RKLB LRCX MRNA SNDK NBIS CRWV ANT MSTR SMH SOXL。保留指数 ETF 与已核实周一、三、五到期核心标的；其余按近期成交活跃度及波动定期更新。2027-01-02 更新，行情截至 2026-12-31；新增标的已核实近期周度期权到期。保留 SOXX 作为板块观察。若某代码没有 Alpaca 行情，扫描日志显示未更新，不假造数据；不含 SPX。
  
 **原始参数**：美东 09:30–13:00 锚定当日上午最高/最低；13:00–15:55 按K线起始时间筛选；3/3 确认 pivot；至少一条边收敛 15% 初始区间；轨距比 ≤0.55、轨距/现价 ≤0.55%；实体≤35%、长影线≥55%、振幅≤14根平均振幅×0.85、触轨容差 25%；每波观察一次及 A+/A 窄幅 Pinbar 一次（同时出现则 Pinbar 优先）；触发后破轨或20分钟重锚最近15根K线，最多2波。上午振幅对照过去20个交易日，至少5个有效历史日；默认只打分级标签，不硬过滤。原源码标题虽然写“SPY共振”，后台 f_scan 并未实际要求 SPY 同时触发，故未人为增加共振过滤。Pinbar 标为“形态确认”，不代表方向确定或真实成交。原图的历史标签没有完全复刻；发送的是当时已确认的3m图与上下轨，CSV保留信号供复盘。
  
